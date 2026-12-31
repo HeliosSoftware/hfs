@@ -50,6 +50,7 @@ use axum::{
 use helios_persistence::tenant::TenantContext;
 use serde_json::{Value, json};
 
+use crate::backends::{MAX_TRANSLATE_MATCHES, ensure_translate_within};
 use crate::error::HtsError;
 use crate::state::AppState;
 use crate::traits::{ConceptMapOperations, TerminologyBackend};
@@ -267,8 +268,18 @@ pub(crate) async fn process_translate<B: TerminologyBackend>(
     // One call for all the codings: they share what is read and the budgets
     // of the engine (see `crate::translate_engine::Reader`).
     let ctx = TenantContext::system();
-    let answers = ConceptMapOperations::translate_all(state.backend(), &ctx, distinct).await?;
-    Ok(parameters_of(combine(answers)))
+    // Every value set evaluated on the way counts towards one total of rows.
+    let answers = crate::backends::request_rows::with_total(ConceptMapOperations::translate_all(
+        state.backend(),
+        &ctx,
+        distinct,
+    ))
+    .await?;
+    let answer = combine(answers);
+    // Each coding is held to the limit by the engine; so is what they add up
+    // to.
+    ensure_translate_within(answer.matches.len(), MAX_TRANSLATE_MATCHES, "matches")?;
+    Ok(parameters_of(answer))
 }
 
 /// One answer for the codings of a CodeableConcept: every match, and
@@ -581,6 +592,11 @@ mod tests {
     use crate::state::AppState;
 
     fn make_app() -> Router {
+        make_app_with("")
+    }
+
+    /// [`make_app`] with the rows `more_rows` (SQL) adds.
+    fn make_app_with(more_rows: &str) -> Router {
         let backend = SqliteTerminologyBackend::in_memory().unwrap();
         {
             let conn = backend.pool().get().unwrap();
@@ -612,6 +628,7 @@ mod tests {
                          'http://example.org/tgt', 'Y', 'wider');",
             )
             .unwrap();
+            conn.execute_batch(more_rows).unwrap();
         }
         let state = AppState::new(backend);
         Router::new()
@@ -1275,6 +1292,61 @@ mod tests {
         });
         let resp = post_json(make_app(), "/ConceptMap/$translate", body).await;
         assert_eq!(resp.status(), 400);
+    }
+
+    /// The limit on the matches holds for what the codings of a
+    /// CodeableConcept add up to: each of these is within it, and so are two
+    /// that add up to exactly the limit.
+    #[tokio::test]
+    async fn translate_holds_the_codings_together_to_the_match_limit() {
+        let most = MAX_TRANSLATE_MATCHES;
+        let (half, rest) = (most / 2, most - most / 2);
+        let app = make_app_with(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= {rest})
+             INSERT INTO concept_map_elements
+                 (map_id, source_system, source_code, target_system, target_code, equivalence)
+             SELECT 'cm1', 'http://example.org/src', 'HALF', 'http://example.org/tgt',
+                    'T' || i, 'equivalent' FROM n WHERE i <= {half}
+             UNION ALL
+             SELECT 'cm1', 'http://example.org/src', 'REST', 'http://example.org/tgt',
+                    'T' || i, 'equivalent' FROM n WHERE i <= {rest}
+             UNION ALL
+             SELECT 'cm1', 'http://example.org/src', 'MORE', 'http://example.org/tgt',
+                    'T' || i, 'equivalent' FROM n;"
+        ));
+        let translate = |codes: &[&str]| {
+            let codings: Vec<Value> = codes
+                .iter()
+                .map(|code| json!({"system": "http://example.org/src", "code": code}))
+                .collect();
+            let body = json!({
+                "resourceType": "Parameters",
+                "parameter": [
+                    {"name": "codeableConcept", "valueCodeableConcept": {"coding": codings}}
+                ]
+            });
+            post_json(app.clone(), "/ConceptMap/$translate", body)
+        };
+        for (codes, expected) in [
+            (&["HALF"][..], half),
+            (&["MORE"][..], rest + 1),
+            (&["HALF", "REST"][..], most),
+        ] {
+            let resp = translate(codes).await;
+            assert_eq!(resp.status(), 200, "{codes:?}");
+            let json = body_json(resp).await;
+            let matches = json["parameter"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["name"] == "match")
+                .count();
+            assert_eq!(matches, expected, "{codes:?}");
+        }
+        let resp = translate(&["HALF", "MORE"]).await;
+        assert_eq!(resp.status(), 422);
+        let json = body_json(resp).await;
+        assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
     }
 
     /// Every coding of a CodeableConcept is looked at, not only the first:

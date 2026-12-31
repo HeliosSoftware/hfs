@@ -118,8 +118,19 @@ fn assess(conn: &Connection) -> Result<(), HtsError> {
     Ok(())
 }
 
+/// The supplements that have the URL of the code system they supplement
+/// ([`crate::modifiers::RefusalKind::SupplementUrl`]), marked by an empty
+/// fourth column. `content` is tested first, so `resource_json` is read for
+/// supplements only.
+const SUPPLEMENT_URL_ROWS: &str = "SELECT 'CodeSystem', url, version, '' FROM code_systems
+      WHERE content = 'supplement'
+        AND (json_extract(resource_json, '$.supplements') = url
+             OR substr(json_extract(resource_json, '$.supplements'), 1, length(url) + 1)
+                = url || '|')";
+
 /// Reads the refused resources: one statement over the three partial
-/// indexes `idx_<table>_use_refusal`, which hold nothing else.
+/// indexes `idx_<table>_use_refusal`, which hold nothing else, and the
+/// supplements of `code_systems`.
 pub(crate) fn load(conn: &Connection) -> Result<RefusedIndex, HtsError> {
     let mut index = RefusedIndex::default();
     let sql = TABLES
@@ -130,6 +141,7 @@ pub(crate) fn load(conn: &Connection) -> Result<RefusedIndex, HtsError> {
                   WHERE use_refusal IS NOT NULL AND use_refusal <> ''"
             )
         })
+        .chain(std::iter::once(SUPPLEMENT_URL_ROWS.to_string()))
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
     let rows: Vec<(String, String, Option<String>, String)> = conn
@@ -142,7 +154,11 @@ pub(crate) fn load(conn: &Connection) -> Result<RefusedIndex, HtsError> {
         })
         .map_err(storage_error)?;
     for (resource_type, url, version, column) in rows {
-        let Some(refusal) = Refusal::from_column(&column) else {
+        let refusal = if column.is_empty() {
+            Refusal::supplement_url(&url, version.as_deref())
+        } else if let Some(refusal) = Refusal::from_column(&column) {
+            refusal
+        } else {
             continue;
         };
         index.add(

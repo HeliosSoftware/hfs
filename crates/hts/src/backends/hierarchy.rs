@@ -9,6 +9,32 @@ use std::collections::{HashMap, HashSet};
 use crate::error::HtsError;
 use crate::types::ExpansionContains;
 
+/// Refuses `$subsumes` on a code system whose hierarchy does not mean
+/// subsumption.
+///
+/// `CodeSystem.hierarchyMeaning` says what it means that one concept is
+/// above another. Only `is-a` is subsumption; a code system that states no
+/// meaning is taken to mean it. In a `part-of`, `grouped-by` or
+/// `classified-with` hierarchy (or one with a meaning this server does not
+/// know) a concept is not a kind of the concept above it, so whether one
+/// subsumes the other cannot be answered from the hierarchy and the request
+/// is refused, whatever the two codes are. Hierarchy filters of a value set
+/// (`is-a`, `descendent-of`, …) are not affected: they select by position in
+/// the hierarchy the code system defines, as FHIR words them.
+pub(crate) fn ensure_hierarchy_means_subsumption(
+    system_url: &str,
+    meaning: Option<&str>,
+) -> Result<(), HtsError> {
+    match meaning {
+        None | Some("is-a") => Ok(()),
+        Some(meaning) => Err(HtsError::ParameterNotSupported(format!(
+            "Subsumption cannot be tested in the code system '{system_url}': its \
+             hierarchyMeaning is '{meaning}', and only an is-a hierarchy states that one \
+             concept subsumes another"
+        ))),
+    }
+}
+
 /// Deepest tree [`nest_expansion`] builds, in levels below a root.
 ///
 /// The builder, the walkers over `contains` and the serializer all recurse
@@ -40,12 +66,12 @@ pub(crate) type ConceptKey = (String, String, Option<String>);
 /// deterministic regardless of edge storage order.
 ///
 /// A hierarchy deeper than [`MAX_HIERARCHY_DEPTH`] is refused with
-/// [`HtsError::TooCostly`].
+/// [`HtsError::ExpansionTooCostly`].
 ///
 /// A concept is repeated under each of its parents, so the tree can hold far
 /// more nodes than `flat` has concepts: a ladder of two concepts per level
 /// doubles with every level. `max_nodes` bounds the nodes built; one more is
-/// refused with [`HtsError::TooCostly`] before anything further is cloned.
+/// refused with [`HtsError::ExpansionTooCostly`] before anything further is cloned.
 /// `None` builds the whole tree.
 pub(crate) fn nest_expansion(
     flat: Vec<ExpansionContains>,
@@ -117,13 +143,15 @@ impl NodeBudget {
     fn take_one(&mut self) -> Result<(), HtsError> {
         self.built += 1;
         match self.limit {
-            Some(limit) if self.built > u64::from(limit) => Err(HtsError::TooCostly(format!(
-                "The hierarchical expansion has more than {limit} entries, which exceeds the \
+            Some(limit) if self.built > u64::from(limit) => {
+                Err(HtsError::ExpansionTooCostly(format!(
+                    "The hierarchical expansion has more than {limit} entries, which exceeds the \
                  server limit of {limit} (HTS_MAX_EXPANSION_SIZE; the X-TOO-COSTLY-THRESHOLD \
                  header can move it for one request, up to HTS_MAX_EXPANSION_SIZE_CEILING). \
                  A concept is listed under each of its parents; request the expansion \
                  without hierarchical=true to list each concept once"
-            ))),
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -137,7 +165,7 @@ impl NodeBudget {
 /// nests under each of its parents.
 ///
 /// `path` is also the depth of `key`: the walk stops with
-/// [`HtsError::TooCostly`] before it goes below [`MAX_HIERARCHY_DEPTH`].
+/// [`HtsError::ExpansionTooCostly`] before it goes below [`MAX_HIERARCHY_DEPTH`].
 fn build_subtree(
     key: &ConceptKey,
     items_map: &HashMap<ConceptKey, ExpansionContains>,
@@ -149,7 +177,7 @@ fn build_subtree(
     let mut item = items_map[key].clone();
     if let Some(children) = parent_to_children.get(key) {
         if path.len() >= MAX_HIERARCHY_DEPTH && children.iter().any(|c| !path.contains(c)) {
-            return Err(HtsError::TooCostly(format!(
+            return Err(HtsError::ExpansionTooCostly(format!(
                 "The hierarchy of this expansion is more than {MAX_HIERARCHY_DEPTH} levels deep; \
                  request it without hierarchical=true"
             )));
@@ -340,6 +368,20 @@ mod tests {
     }
 
     #[test]
+    fn only_an_is_a_hierarchy_tests_subsumption() {
+        for meaning in [None, Some("is-a")] {
+            assert!(ensure_hierarchy_means_subsumption(SYS, meaning).is_ok());
+        }
+        for meaning in ["part-of", "grouped-by", "classified-with", "other"] {
+            let err = ensure_hierarchy_means_subsumption(SYS, Some(meaning)).unwrap_err();
+            let HtsError::ParameterNotSupported(text) = err else {
+                panic!("{err:?}");
+            };
+            assert!(text.contains(SYS) && text.contains(meaning), "{text}");
+        }
+    }
+
+    #[test]
     fn a_chain_at_the_depth_bound_is_nested() {
         let (nodes, map) = chain(MAX_HIERARCHY_DEPTH + 1);
         let tree = nest(nodes, &map);
@@ -352,7 +394,10 @@ mod tests {
         for len in [MAX_HIERARCHY_DEPTH + 2, 50_000] {
             let (nodes, map) = chain(len);
             let err = nest_expansion(nodes, &map, None).expect_err("too deep");
-            assert!(matches!(err, HtsError::TooCostly(_)), "{len}: {err}");
+            assert!(
+                matches!(err, HtsError::ExpansionTooCostly(_)),
+                "{len}: {err}"
+            );
         }
     }
 
@@ -402,7 +447,7 @@ mod tests {
     fn a_poly_hierarchy_past_the_node_limit_is_refused() {
         let (nodes, map) = ladder(4);
         let err = nest_expansion(nodes, &map, Some(29)).expect_err("30 nodes, limit 29");
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err}");
     }
 
     #[test]
@@ -411,7 +456,7 @@ mod tests {
         let (nodes, map) = ladder(40);
         let started = std::time::Instant::now();
         let err = nest_expansion(nodes, &map, Some(3500)).expect_err("far past the limit");
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 

@@ -4,7 +4,8 @@
 //! sets in place of codes, and a database written before the map groups
 //! were stored. The PostgreSQL twins of these tests are in
 //! `postgres_http_tests.rs`; the scenarios are in
-//! `common/translate_scenarios.rs`.
+//! `common/translate_scenarios.rs`. The limit on match content is tested here
+//! on both backends.
 
 #![cfg(feature = "sqlite")]
 
@@ -173,6 +174,194 @@ async fn a_value_set_that_cannot_be_evaluated_is_looked_up_once() {
     };
     translate_with(&mut reader, &c0).await.unwrap();
     assert_eq!(reader.value_set_lookups(), 2);
+}
+
+/// A target value set gives a match per code, each with the element's
+/// `dependsOn`: a large attribute is refused once the matches of the request
+/// hold too much of it, also when it is the codings together that do.
+#[tokio::test]
+async fn a_large_attribute_is_not_repeated_without_limit() {
+    use serde_json::{Value, json};
+
+    let app = TestApp::new();
+    let ns = "http://t.example/n";
+    let (source, target) = (format!("{ns}/cs/source"), format!("{ns}/cs/target"));
+    let codes: Vec<Value> = (0..20).map(|i| json!({"code": format!("k{i}")})).collect();
+    // Twenty matches of each: 2 MB, 6 MB, 6 MB and 20 MB.
+    let element = |code: &str, size: usize| {
+        json!({"code": code, "target": [{
+            "valueSet": format!("{ns}/vs/all"),
+            "relationship": "equivalent",
+            "dependsOn": [{"attribute": "a", "valueString": "x".repeat(size)}]
+        }]})
+    };
+    scenarios::import(
+        app.router(),
+        &[
+            json!({"resourceType": "CodeSystem", "url": target, "version": "1", "status": "active",
+                   "content": "complete", "concept": codes}),
+            json!({"resourceType": "ValueSet", "url": format!("{ns}/vs/all"), "version": "1",
+                   "status": "active", "compose": {"include": [{"system": target}]}}),
+            json!({"resourceType": "ConceptMap", "url": format!("{ns}/cm"), "version": "1",
+            "status": "active", "group": [{"source": source, "target": target, "element": [
+                element("small", 100_000),
+                element("medium", 300_000),
+                element("medium-too", 300_000),
+                element("large", 1_000_000),
+            ]}]}),
+        ],
+    )
+    .await;
+    for (asked, expected) in [
+        (&["small"][..], 200),
+        (&["medium"][..], 200),
+        (&["large"][..], 422),
+        (&["medium", "medium-too"][..], 422),
+    ] {
+        let coding: Vec<Value> = asked
+            .iter()
+            .map(|code| json!({"system": source, "code": code}))
+            .collect();
+        let (status, body) = scenarios::translate(
+            app.router(),
+            &json!({"resourceType": "Parameters", "parameter": [
+                {"name": "codeableConcept", "valueCodeableConcept": {"coding": coding}}
+            ]}),
+        )
+        .await;
+        assert_eq!(status, expected, "{asked:?}");
+        if expected == 200 {
+            let matches = body["parameter"].as_array().unwrap().iter();
+            assert_eq!(matches.filter(|p| p["name"] == "match").count(), 20);
+        } else {
+            assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
+        }
+    }
+}
+
+/// Codes in the target value set of [`the_content_limit_ignores_the_cache`]:
+/// a power of two, so that the matches of two codings can hold 8 MiB exactly.
+const TARGETS: usize = 16;
+
+/// The codings of a request are held to 8 MiB of match content together,
+/// whether their answers are worked out or come from a cache.
+async fn the_content_limit_ignores_the_cache(router: &axum::Router, ns: &str) {
+    use serde_json::{Value, json};
+
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let (source, target) = (format!("{ns}/cs/source"), format!("{ns}/cs/target"));
+    let (map, one) = (format!("{ns}/cm"), format!("{ns}/vs/one"));
+    let codes: Vec<Value> = (0..TARGETS)
+        .map(|i| json!({"code": format!("k{i:02}")}))
+        .collect();
+    // An element whose matches hold `bytes` of content each: the comment
+    // fills up what the rest of the match does not take.
+    let element = |code: &str, bytes: usize| {
+        let rest = "equivalent".len()
+            + target.len()
+            + "k00".len()
+            + map.len()
+            + "1".len()
+            + source.len()
+            + code.len();
+        json!({"code": code, "target": [{
+            "valueSet": format!("{ns}/vs/all"),
+            "relationship": "equivalent",
+            "comment": "x".repeat(bytes - rest)
+        }]})
+    };
+    let half = LIMIT / TARGETS / 2;
+    scenarios::import(
+        router,
+        &[
+            json!({"resourceType": "CodeSystem", "url": target, "version": "1", "status": "active",
+                   "content": "complete", "concept": codes}),
+            json!({"resourceType": "ValueSet", "url": format!("{ns}/vs/all"), "version": "1",
+                   "status": "active", "compose": {"include": [{"system": target}]}}),
+            json!({"resourceType": "ValueSet", "url": one, "version": "1", "status": "active",
+                   "compose": {"include": [{"system": target, "concept": [{"code": "k00"}]}]}}),
+            json!({"resourceType": "ConceptMap", "url": map, "version": "1",
+            "status": "active", "group": [{"source": source, "target": target, "element": [
+                element("large", half * 3 / 2),
+                element("large-too", half * 3 / 2),
+                element("half", half),
+                element("half-too", half),
+                element("half-and-one", half + 1),
+            ]}]}),
+        ],
+    )
+    .await;
+
+    let ask = async |codes: &[&str], scope: Option<&str>| {
+        let coding: Vec<Value> = codes
+            .iter()
+            .map(|code| json!({"system": source, "code": code}))
+            .collect();
+        let mut parameter =
+            vec![json!({"name": "codeableConcept", "valueCodeableConcept": {"coding": coding}})];
+        if let Some(scope) = scope {
+            parameter.push(json!({"name": "targetScope", "valueUri": scope}));
+        }
+        scenarios::translate(
+            router,
+            &json!({"resourceType": "Parameters", "parameter": parameter}),
+        )
+        .await
+    };
+    let matches = |body: &Value| {
+        let parameters = body["parameter"].as_array().into_iter().flatten();
+        parameters.filter(|p| p["name"] == "match").count()
+    };
+
+    // Two codings, the target scope, and the matches of both together, or
+    // `None` when they are too much.
+    for (first, second, scope, expected) in [
+        ("large", "large-too", None, None),
+        ("half", "half-too", None, Some(2 * TARGETS)),
+        ("half", "half-and-one", None, None),
+        // The second is read as the first of its codes, so it has the matches
+        // of the first coding: they are returned once and count twice.
+        ("large", "large, other", None, None),
+        // What the target scope leaves out does not count.
+        ("large", "large-too", Some(one.as_str()), Some(2)),
+    ] {
+        // Each coding alone puts its answer in the cache; the request for
+        // both does not.
+        let mut answers = vec![ask(&[first, second], scope).await];
+        for alone in [first, second] {
+            let (status, body) = ask(&[alone], scope).await;
+            assert_eq!(status, 200, "{alone} alone");
+            assert_eq!(matches(&body), if scope.is_some() { 1 } else { TARGETS });
+            answers.push(ask(&[first, second], scope).await);
+        }
+        for (cached, (status, body)) in answers.iter().enumerate() {
+            let case = format!("{first} + {second}, {scope:?}, {cached} answered before");
+            match expected {
+                Some(count) => {
+                    assert_eq!(*status, 200, "{case}");
+                    assert_eq!(matches(body), count, "{case}");
+                }
+                None => {
+                    assert_eq!(*status, 422, "{case}");
+                    assert_eq!(body["issue"][0]["code"], "too-costly", "{case}");
+                }
+            }
+            assert!(*body == answers[0].1, "{case}: not the first answer");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_content_limit_is_the_same_for_repeated_codings() {
+    let app = TestApp::new();
+    the_content_limit_ignores_the_cache(app.router(), "http://t.example/o").await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_the_content_limit_is_the_same_for_cached_codings() {
+    let app = common::TestAppPg::new_isolated().await;
+    the_content_limit_ignores_the_cache(app.router(), "http://pg-translate.example/o").await;
 }
 
 /// A database written before `$translate` stored the groups of a map

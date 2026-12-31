@@ -39,7 +39,7 @@ use crate::error::HtsError;
 use crate::language::requested_languages;
 use crate::state::{AppState, CacheEpoch, LookupHandlerCache, NotFoundCache};
 use crate::traits::{SupplementInfo, TerminologyBackend};
-use crate::types::{DesignationValue, LookupRequest, ResourceIdentity};
+use crate::types::{DesignationValue, LookupRequest, PropertyValue, ResourceIdentity};
 
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
@@ -47,6 +47,7 @@ use super::params::{
     parse_query_string, property_value_part, query_params_to_fhir_params,
     split_versioned_canonical,
 };
+use super::reserved_code_space;
 
 /// Parameters `$lookup` reads. A request carrying any other name is answered
 /// without the handler caches, so a parameter the operation ignores cannot
@@ -323,13 +324,51 @@ async fn process_lookup_inner<B: TerminologyBackend>(
     for raw in &supplement_inputs {
         let bare = canonical_url(raw);
         match state.backend().supplement_target(&ctx, bare).await? {
-            Some(info) if info.targets(&system) => applied_supplements.push(info),
+            Some(info) if info.targets(&system) => {
+                info.usable()?;
+                applied_supplements.push(info)
+            }
             _ => return Err(supplement_not_found(bare)),
         }
     }
     let display_language = req.display_language.clone();
+    // What is needed to answer for a code the code system does not define
+    // and reserves a code space for. A lookup as of a `date` is about what
+    // the code system defined then.
+    let reserved_lookup = req.date.is_none().then(|| {
+        let version = match instance {
+            Some(selected) => selected.version.clone(),
+            None => req.version.clone(),
+        };
+        (version, req.properties.clone())
+    });
 
-    let mut resp = state.backend().lookup(&ctx, req).await?;
+    let mut resp = match state.backend().lookup(&ctx, req).await {
+        Ok(resp) => resp,
+        Err(HtsError::NotFound(message)) => {
+            let Some((version, properties)) = reserved_lookup else {
+                return Err(HtsError::NotFound(message));
+            };
+            // A code in a reserved code space is a code of the code system,
+            // whether or not anything defines it. Only a lookup that found
+            // nothing gets here, and it costs no statement when the code
+            // system reserves no code space.
+            match reserved_code_space::resolve(
+                state.backend(),
+                &ctx,
+                &system,
+                version.as_deref(),
+                &code,
+                &applied_supplements,
+            )
+            .await?
+            {
+                Some(reserved) => reserved_code_space::lookup_response(&reserved, &properties),
+                None => return Err(HtsError::NotFound(message)),
+            }
+        }
+        Err(other) => return Err(other),
+    };
 
     // A supplement whose `supplements` canonical names a version only applies
     // to that version of the code system. The version in use is only known
@@ -386,6 +425,15 @@ async fn process_lookup_inner<B: TerminologyBackend>(
     // Both backends always set it, so there is no falling back to
     // `resp.display`, which may be a translation.
     let own_display = resp.default_display.clone();
+    // A designation that states no language is in the language of the code
+    // system, as the display is.
+    if let Some(lang) = cs_language.as_deref() {
+        for designation in &mut resp.designations {
+            if designation.language.is_none() {
+                designation.language = Some(lang.to_string());
+            }
+        }
+    }
     if let (Some(lang), Some(disp)) = (cs_language.as_deref(), own_display) {
         let already = resp
             .designations
@@ -520,13 +568,10 @@ async fn process_lookup_inner<B: TerminologyBackend>(
             if global_supplements.contains(info) && !used_global_supplements.contains(&info) {
                 used_global_supplements.push(info);
             }
-            resp.properties
-                .extend(list.iter().cloned().map(|mut property| {
-                    if property.value_type != "Coding" {
-                        property.value_type = "string".into();
-                    }
-                    property
-                }));
+            // The value keeps the type the supplement gives it (a
+            // `valueCode` stays a code), as a property of the code system
+            // itself does.
+            resp.properties.extend(list.iter().cloned());
         }
     }
 
@@ -566,22 +611,52 @@ async fn process_lookup_inner<B: TerminologyBackend>(
         parameter.push(json!({"name": "display", "valueString": display}));
     }
 
+    // What `property` asks for beside the properties of the concept. With no
+    // `property` the server chooses, and returns the definition and the
+    // designations; `*` asks for everything; a list asks for what it names,
+    // and a name the server does not know is ignored.
+    let requested_properties = collect_str_params(&params, "property");
+    let asks_everything = requested_properties.iter().any(|p| p == "*");
+    let asks = |name: &str| {
+        requested_properties.is_empty()
+            || asks_everything
+            || requested_properties.iter().any(|p| p == name)
+    };
+
     // Top-level concept definition (free-form text from concepts.definition).
-    if let Some(def) = resp.definition {
+    if let Some(def) = resp.definition.filter(|_| asks("definition")) {
         parameter.push(json!({"name": "definition", "valueString": def}));
     }
 
     // Echo back the system + code so the IG fixtures can confirm what we
-    // looked up; also surface `abstract` from the notSelectable property
-    // when set.
+    // looked up.
     parameter.push(json!({"name": "system", "valueUri": system}));
     parameter.push(json!({"name": "code", "valueCode": code}));
-    if resp
-        .properties
-        .iter()
-        .any(|p| p.code == "notSelectable" && p.value == "true")
-    {
-        parameter.push(json!({"name": "abstract", "valueBoolean": true}));
+
+    // A concept that is not selectable always says so, with `abstract` and
+    // the `notSelectable` property, whatever was asked for. One that is
+    // selectable says so when asked: by `*`, or by name.
+    let has_not_selectable = resp.properties.iter().any(|p| p.code == "notSelectable");
+    let not_selectable = resp.not_selectable
+        || resp
+            .properties
+            .iter()
+            .any(|p| p.code == "notSelectable" && p.value == "true");
+    let asked_for_selectable = !requested_properties.is_empty()
+        && (asks_everything
+            || requested_properties
+                .iter()
+                .any(|p| p == "notSelectable" || p == "abstract"));
+    if not_selectable || asked_for_selectable {
+        parameter.push(json!({"name": "abstract", "valueBoolean": not_selectable}));
+        if !has_not_selectable {
+            resp.properties.push(PropertyValue {
+                code: "notSelectable".into(),
+                value_type: "boolean".into(),
+                value: not_selectable.to_string(),
+                description: None,
+            });
+        }
     }
 
     for prop in resp.properties {
@@ -593,6 +668,9 @@ async fn process_lookup_inner<B: TerminologyBackend>(
         parameter.push(json!({"name": "property", "part": parts}));
     }
 
+    if !asks("designation") {
+        resp.designations.clear();
+    }
     for desig in resp.designations {
         let mut parts: Vec<Value> = vec![];
 
@@ -657,7 +735,7 @@ pub async fn lookup_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = extract_parameter_array(&body)?;
     let language_from_header = inject_display_language(&headers, &mut params);
-    let value = process_lookup(&state, params).await?;
+    let value = super::on_request_state!(&state, &params, |st| process_lookup(st, params).await)?;
     Ok(fhir_respond(
         without_header_language_warning(value, language_from_header),
         format,
@@ -679,7 +757,7 @@ pub async fn get_lookup_handler<B: TerminologyBackend>(
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let mut params = query_params_to_fhir_params(pairs);
     let language_from_header = inject_display_language(&headers, &mut params);
-    let value = process_lookup(&state, params).await?;
+    let value = super::on_request_state!(&state, &params, |st| process_lookup(st, params).await)?;
     Ok(fhir_respond(
         without_header_language_warning(value, language_from_header),
         format,
@@ -769,7 +847,9 @@ pub async fn lookup_by_id_post<B: TerminologyBackend>(
     let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     let mut params = inject_instance(raw_params, &instance);
     let language_from_header = inject_display_language(&headers, &mut params);
-    let value = process_lookup_selected(&state, params, Some(&instance)).await?;
+    let value = super::on_request_state!(&state, &params, |st| {
+        process_lookup_selected(st, params, Some(&instance)).await
+    })?;
     Ok(fhir_respond(
         without_header_language_warning(value, language_from_header),
         format,
@@ -800,7 +880,9 @@ pub async fn get_lookup_by_id<B: TerminologyBackend>(
     let params = query_params_to_fhir_params(pairs);
     let mut params = inject_instance(params, &instance);
     let language_from_header = inject_display_language(&headers, &mut params);
-    let value = process_lookup_selected(&state, params, Some(&instance)).await?;
+    let value = super::on_request_state!(&state, &params, |st| {
+        process_lookup_selected(st, params, Some(&instance)).await
+    })?;
     Ok(fhir_respond(
         without_header_language_warning(value, language_from_header),
         format,

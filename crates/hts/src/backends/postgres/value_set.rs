@@ -4,9 +4,14 @@
 
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
+use tokio::sync::OwnedSemaphorePermit;
 
+use crate::backends::closure_table::{Walk, covered_sql, walk_sql};
+use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
+use crate::backends::duplicates::may_list_twice;
 use crate::backends::expansion_budget::{
     ExpansionBudget, RefExpansion, RefMemo, contained_value_sets,
 };
@@ -14,16 +19,26 @@ use crate::backends::expansion_restriction::{
     DroppedCodes, ExpansionRestriction, count_kept, dedupe_expansion, retain_kept, splice_dropped,
 };
 use crate::backends::hierarchy::ConceptKey;
+use crate::backends::holds_a_code_in_two_versions;
+use crate::backends::response_cache::{ResponseCache, cache_key, recall, remember, response_cache};
+use crate::backends::validate_answer::*;
 use crate::ecl;
 use crate::error::HtsError;
+use crate::state::CacheCost;
 use crate::traits::ValueSetOperations;
+use crate::tx_resources::TxValueSets;
 use crate::types::{
     ExpandRequest, ExpandResponse, ExpansionContains, ResourceSearchQuery, ValidateCodeRequest,
     ValidateCodeResponse,
 };
 
 use super::code_system::build_synthetic_resource;
+use super::compact_expansion::CompactExpansion;
+use super::schema::ensure_closure_usable;
+use super::supplement_filters::{self as stored_supplements, SupplementWalk};
 use super::{PostgresTerminologyBackend, error_chain};
+use crate::backends::supplement_filters;
+use crate::slots::RequestSlots;
 
 // ── Iter 7k+: process-global cache for the closure COUNT(*) query ──────────
 // `SELECT COUNT(*) FROM concept_closure WHERE (system_id, ancestor_code) =
@@ -34,13 +49,11 @@ use super::{PostgresTerminologyBackend, error_chain};
 // process-wide.
 //
 // Keyed by `(system_id, root_code)`. Cleared on import via
-// `PostgresTerminologyBackend::clear_response_caches`, which mirrors the
-// eviction hook used by the other per-instance caches
-// (`inline_compose_cache`, `lookup_response_cache`, ...).
+// `PostgresTerminologyBackend::invalidate_caches`, like the per-instance
+// caches (`inline_compose_cache`, `lookup_response_cache`, ...).
 //
-// Bounded to `CLOSURE_COUNT_CACHE_MAX` (16384) to mirror the existing
-// `PG_COMPOSE_CACHE_MAX` pattern — once full, new entries are silently
-// dropped. The bench pool is ~100 unique roots per system, far under the cap.
+// Bounded to `CLOSURE_COUNT_CACHE_MAX` entries. The bench pool is ~100 unique
+// roots per system, far under the cap.
 #[allow(clippy::type_complexity)]
 static CLOSURE_COUNT_CACHE: OnceLock<Arc<RwLock<HashMap<(String, String), u32>>>> = OnceLock::new();
 
@@ -63,8 +76,9 @@ fn closure_count_put(system_id: &str, root_code: &str, count: u32) {
         return;
     }
     if let Ok(mut g) = closure_count_cache().write() {
+        // Entries are tiny and cheap to recompute, so a full memo starts over.
         if g.len() >= CLOSURE_COUNT_CACHE_MAX {
-            return;
+            g.clear();
         }
         g.insert((system_id.to_owned(), root_code.to_owned()), count);
     }
@@ -86,8 +100,9 @@ fn closure_count_put(system_id: &str, root_code: &str, count: u32) {
 // list iter 7k rejected — keeps memory tiny: the EX01 pool never pages past
 // offset+count ≈ 1500, and [`CLOSURE_PREFIX_LEN`] gives generous headroom.
 //
-// Keyed by `fnv64(url | value_set_version)`. Cleared on import via
-// `clear_response_caches`. Bounded to `CLOSURE_PREFIX_CACHE_MAX`.
+// Keyed by the URL and the value-set version pin. Cleared by
+// `invalidate_caches`. Bounded in entries and in bytes like the other response
+// memos: a full prefix takes about half a megabyte, so over a hundred fit.
 pub(super) struct RootPrefix {
     system: String,
     /// Total descendant count (closure rows for this ancestor).
@@ -104,34 +119,32 @@ pub(super) struct RootPrefix {
 /// other callers while keeping the cold prefix fetch and memory bounded.
 const CLOSURE_PREFIX_LEN: usize = 4096;
 
-#[allow(clippy::type_complexity)]
-static CLOSURE_PREFIX_CACHE: OnceLock<Arc<RwLock<HashMap<u64, Arc<RootPrefix>>>>> = OnceLock::new();
+/// How many listed codes of an enumerated include one statement looks up.
+const ENUMERATED_CODES_PER_STATEMENT: usize = 1000;
 
-pub(super) fn root_prefix_cache() -> &'static Arc<RwLock<HashMap<u64, Arc<RootPrefix>>>> {
-    CLOSURE_PREFIX_CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new())))
+static CLOSURE_PREFIX_CACHE: OnceLock<ResponseCache<RootPrefix>> = OnceLock::new();
+
+pub(super) fn root_prefix_cache() -> &'static ResponseCache<RootPrefix> {
+    CLOSURE_PREFIX_CACHE.get_or_init(|| response_cache(CLOSURE_PREFIX_CACHE_MAX))
 }
 
 const CLOSURE_PREFIX_CACHE_MAX: usize = 16384;
 
-fn root_prefix_get(key: u64) -> Option<Arc<RootPrefix>> {
-    root_prefix_cache().read().ok()?.get(&key).cloned()
-}
-
-fn root_prefix_put(key: u64, rp: Arc<RootPrefix>) {
-    if let Ok(mut g) = root_prefix_cache().write() {
-        if g.len() >= CLOSURE_PREFIX_CACHE_MAX {
-            return;
-        }
-        g.insert(key, rp);
+impl CacheCost for RootPrefix {
+    fn cache_cost(&self) -> usize {
+        let prefix = self.prefix.iter().map(|entry| {
+            let (code, display) = entry;
+            size_of_val(entry) + code.len() + display.as_ref().map_or(0, String::len)
+        });
+        size_of::<Self>() + self.system.len() + prefix.sum::<usize>()
     }
 }
 
 /// Cache key for a `?fhir_vs=isa/X` root prefix — folds the URL and the
 /// optional value-set version pin (count / offset are post-cache slicing
 /// knobs and are NOT part of the key).
-fn build_root_prefix_key(url: &str, value_set_version: Option<&str>) -> u64 {
-    let canonical = format!("root-prefix|{url}|{}", value_set_version.unwrap_or(""));
-    fnv64(canonical.as_bytes())
+fn build_root_prefix_key(url: &str, value_set_version: Option<&str>) -> String {
+    cache_key(&("root-prefix", url, value_set_version))
 }
 
 /// Slice the `[offset, offset + count)` window out of a cached root prefix.
@@ -207,7 +220,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // regardless of `count`, which made bench scenarios EX02/EX04/EX07
         // 422 even though the caller only wanted a 10-200 code page. Gate the
         // check the same way SQLite does so a paginating client gets its page.
-        let cap_enforced = req.count.is_none();
+        let unpaged = req.count.is_none();
 
         // `activeOnly` / `excludeNotForUI`: the codes are left out of the
         // expansion before it is counted or paged. Every path below that
@@ -216,6 +229,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // its own key) or is skipped, so the request reaches the common tail
         // of this function, which restricts, then counts, then pages.
         let restriction = ExpansionRestriction::of(&req);
+        // The cap is on the expansion the caller asked for: one with a text
+        // filter or a restriction is checked once that was applied, as on
+        // SQLite.
+        let cap_enforced = unpaged && takes_every_code(&req);
 
         // ── Pool-free warm-hit fast path ─────────────────────────────────
         // Check the in-memory inline_compose_cache before acquiring a pool
@@ -223,18 +240,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // are populated) does not need DB access at all; holding a pool
         // connection on warm-hit was the bottleneck causing EX01 to stay
         // at 123 RPS in iter 4+5 even with full cache coverage.
-        let warm_cache_key: Option<u64> = if let Some(url) = req.url.as_deref() {
+        let shared_key: Option<String> = if let Some(url) = req.url.as_deref() {
             // URL-based: key is the same as the URL cold-miss path. Skip when
             // hierarchical (those bypass the cache).
             if req.hierarchical != Some(true) {
-                Some(build_url_cache_key(
-                    url,
-                    req.value_set_version.as_deref(),
-                    req.selected_value_set_id.as_deref(),
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                ))
+                Some(build_url_cache_key(url, &req))
             } else {
                 None
             }
@@ -247,29 +257,35 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     .and_then(|c| c.as_array())
                     .cloned()
                     .unwrap_or_default();
-                compose_str_opt.map(|compose_str| {
-                    build_inline_cache_key(
-                        &compose_str,
-                        &req.force_system_versions,
-                        &req.system_version_defaults,
-                        &req.default_value_set_versions,
-                        &contained_vec,
-                    )
-                })
+                compose_str_opt
+                    .map(|compose_str| build_inline_cache_key(&compose_str, &contained_vec, &req))
             } else {
                 None
             }
         } else {
             None
         };
-        if let Some(k) = warm_cache_key {
-            // A restricted request is served from the restricted form only;
-            // until that exists it goes on to build it from the database.
-            let k = restriction.variant_hash(k);
-            if let Some(arc) = cache_get_initialized(&self.inline_compose_cache, k) {
-                return Ok(serve_from_cached(&arc, &req));
+        // A restricted request is served from the restricted form only; until
+        // that exists it goes on to build it.
+        let warm_key = shared_key.as_deref().map(|key| {
+            if restriction.any() {
+                Cow::Owned(restriction.variant_key(key))
+            } else {
+                Cow::Borrowed(key)
             }
+        });
+        if let Some(codes) = warm_key
+            .as_deref()
+            .and_then(|key| self.inline_compose_cache.get(key))
+        {
+            let implicit = req.selected_value_set_id.is_none()
+                && req
+                    .url
+                    .as_deref()
+                    .is_some_and(|url| parse_fhir_vs_url(url).is_some());
+            return page_shared(&self.filter_slots, codes, &req, implicit).await;
         }
+        let load_limit = self.load_limit(req.persisted_expansion_limit.or(req.max_expansion_size));
 
         // ── Root-prefix warm-hit fast path (EX01) ────────────────────────
         // `?fhir_vs=isa/X` descendant prefixes are cached per root; a warm
@@ -290,7 +306,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     && req.tx_resources.is_empty()
                 {
                     let key = build_root_prefix_key(url, req.value_set_version.as_deref());
-                    if let Some(rp) = root_prefix_get(key) {
+                    if let Some(rp) = recall(root_prefix_cache(), &key) {
                         if let Some(resp) =
                             serve_root_prefix(&rp, req.offset.unwrap_or(0), count, req.offset)
                         {
@@ -301,7 +317,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             }
         }
 
-        let _slot = self.expansion_slots.acquire().await?;
+        let budget = &RowBudget::new(self.max_compose_rows);
+        let slot = self.expansion_slots.acquire().await?;
         let mut client = self
             .pool
             .get()
@@ -309,6 +326,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
 
         let mut compose_is_enumerated = false;
+        let mut pre_expanded = false;
+        // The form of a shared expansion to answer from, and whether its value
+        // set is an implicit one. Answered below, once the slot is released.
+        let mut shared: Option<(Arc<CompactExpansion>, bool)> = None;
         let all_codes: Vec<ExpansionContains> = if let Some(url) = req.url.as_deref() {
             // ── `?fhir_vs` implicit ValueSet short-circuit (FHIR R4 §4.8.7) ──
             // A CodeSystem URL with `?fhir_vs` or `?fhir_vs=isa/<code>` is an
@@ -335,6 +356,22 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         )));
                     }
                 };
+                // `isa/<code>` names the code as the code system stores it
+                // from here on, so that every spelling of the code is one
+                // value set, and one cache entry (#4130).
+                let stored_spelling = implicit_vs_in_stored_spelling(
+                    &client,
+                    &self.code_case_flags,
+                    &system_id,
+                    &cs_url,
+                    &pattern,
+                )
+                .await?;
+                let (stored_spelling_url, pattern) = match stored_spelling {
+                    Some((url, pattern)) => (Some(url), pattern),
+                    None => (None, pattern),
+                };
+                let url = stored_spelling_url.as_deref().unwrap_or(url);
 
                 // ── Iter 7k: paginated closure-table fast path ─────────────
                 // For `?fhir_vs=isa/X` with a bounded `count` and no other
@@ -394,6 +431,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         FhirVsPattern::IsA(c) => c.clone(),
                         _ => unreachable!(),
                     };
+                    ensure_closure_usable(&client, &system_id).await?;
 
                     // Iter 7n: fetch the root's descendant PREFIX once (PK
                     // index-order scan, no sort — `ORDER BY descendant_code`
@@ -403,26 +441,23 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     // entirely. Every (count, offset) combo for this root
                     // then serves warm from the cached prefix.
                     let prefix_limit = (CLOSURE_PREFIX_LEN as i64) + 1;
-                    let rows = client
-                        .query(
-                            "SELECT cc.descendant_code, c.display
+                    let rows = query_closure(
+                        &client,
+                        Walk::Descendants,
+                        "SELECT cc.descendant_code, c.display
                                FROM concept_closure cc
                                JOIN concepts c
                                  ON c.system_id = $1 AND c.code = cc.descendant_code
                               WHERE cc.system_id = $1 AND cc.ancestor_code = $2
                               ORDER BY cc.descendant_code
                               LIMIT $3",
-                            &[&system_id, &root_code, &prefix_limit],
-                        )
-                        .await
-                        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+                        &[&system_id, &root_code, &prefix_limit],
+                    )
+                    .await?;
 
                     let complete = rows.len() <= CLOSURE_PREFIX_LEN;
-                    let prefix: Vec<(String, Option<String>)> = rows
-                        .into_iter()
-                        .take(CLOSURE_PREFIX_LEN)
-                        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-                        .collect();
+                    let prefix: Vec<(String, Option<String>)> =
+                        rows.into_iter().take(CLOSURE_PREFIX_LEN).collect();
 
                     // Total for `ExpandResponse.total`: free when the prefix
                     // is complete; otherwise the process-wide memoised
@@ -432,16 +467,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     } else if let Some(c) = closure_count_get(&system_id, &root_code) {
                         c
                     } else {
-                        let total_row = client
-                            .query_one(
-                                "SELECT COUNT(*) FROM concept_closure \
-                                  WHERE system_id = $1 AND ancestor_code = $2",
-                                &[&system_id, &root_code],
-                            )
-                            .await
-                            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-                        let c: i64 = total_row.get(0);
-                        c.max(0) as u32
+                        count_descendants(&client, &system_id, &root_code).await?
                     };
                     closure_count_put(&system_id, &root_code, total);
 
@@ -451,7 +477,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         prefix,
                         complete,
                     });
-                    root_prefix_put(
+                    remember(
+                        root_prefix_cache(),
                         build_root_prefix_key(url, req.value_set_version.as_deref()),
                         Arc::clone(&rp),
                     );
@@ -468,72 +495,40 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     // through to the compute path below (EX01 never does).
                 }
 
-                // Single-flight cache check — keyed by URL + version pins. EX01
-                // hits the same `?fhir_vs=isa/<code>` per pool entry hundreds
-                // of times during a 30s vu=50 run; cold-miss is a recursive
-                // CTE on SNOMED. The OnceCell collapses simultaneous misses
-                // onto one compute.
-                let cache_key = build_url_cache_key(
-                    url,
-                    req.value_set_version.as_deref(),
-                    req.selected_value_set_id.as_deref(),
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                );
-                let cache_eligible = req.hierarchical != Some(true);
-                let cell = if cache_eligible {
-                    cache_cell(&self.inline_compose_cache, cache_key)
-                } else {
-                    None
+                // Shared by URL + version pins: EX01 hits the same
+                // `?fhir_vs=isa/<code>` per pool entry hundreds of times
+                // during a 30s vu=50 run, and a cold miss on SNOMED is heavy.
+                let compute = async {
+                    let compose = build_implicit_compose_value(&cs_url, &pattern).to_string();
+                    // An implicit value set has no property filter.
+                    compute_expansion(
+                        &client,
+                        Some(&compose),
+                        &req.force_system_versions,
+                        &req.system_version_defaults,
+                        &req.default_value_set_versions,
+                        load_limit,
+                        &mut SupplementWalk::default(),
+                        budget,
+                    )
+                    .await
                 };
-                if let Some(cell) = cell.as_ref() {
-                    let force_sv = &req.force_system_versions;
-                    let sysv = &req.system_version_defaults;
-                    let defvs = &req.default_value_set_versions;
-                    let max_size = req.max_expansion_size;
-                    let client_ref = &client;
-                    let cs_url_ref = &cs_url;
-                    let pattern_ref = &pattern;
-                    let arc = cell
-                        .get_or_try_init(|| async move {
-                            let compose_val = build_implicit_compose_value(cs_url_ref, pattern_ref);
-                            let compose_str = compose_val.to_string();
-                            let codes = compute_expansion(
-                                client_ref,
-                                Some(&compose_str),
-                                force_sv,
-                                sysv,
-                                defvs,
-                            )
-                            .await?;
-                            enforce_cap(&codes, cap_enforced, max_size, /*implicit=*/ true)?;
-                            Ok::<_, HtsError>(std::sync::Arc::new(codes))
-                        })
-                        .await?;
-                    return self
-                        .serve_cached_expansion(&client, cache_key, arc, &req, restriction)
-                        .await;
+                match self
+                    .expand_shared(
+                        shared_key.as_deref(),
+                        &req,
+                        /*implicit=*/ true,
+                        compute,
+                    )
+                    .await?
+                {
+                    Computed::Shared(key, codes) => {
+                        let form = self.shared_form(&client, key, codes, restriction).await?;
+                        shared = Some((form, /*implicit=*/ true));
+                        Vec::new()
+                    }
+                    Computed::Codes(codes) => codes,
                 }
-                // Cache at capacity OR cache_eligible=false (hierarchical):
-                // unprotected compute, no caching.
-                let compose_val = build_implicit_compose_value(&cs_url, &pattern);
-                let compose_str = compose_val.to_string();
-                let codes = compute_expansion(
-                    &client,
-                    Some(&compose_str),
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                )
-                .await?;
-                enforce_cap(
-                    &codes,
-                    cap_enforced,
-                    req.max_expansion_size,
-                    /*implicit=*/ true,
-                )?;
-                codes
             } else {
                 // ── URL-based path (unchanged) ───────────────────────────────────
                 match resolve_selected_value_set(
@@ -559,7 +554,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // Only fires when the caller bounded the request via count,
                         // matches SQLite's call site, and skips when version pins
                         // would change the result (those fall through to the
-                        // existing OnceCell + compute_expansion path below).
+                        // shared compute_expansion path below).
                         if let Some(count) = req.count.filter(|&c| c > 0 && !restriction.any()) {
                             if req.force_system_versions.is_empty()
                                 && req.system_version_defaults.is_empty()
@@ -568,6 +563,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 let page_offset = req.offset.unwrap_or(0) as usize;
                                 if let Some((page, total)) = compose_page_fast_pg(
                                     &client,
+                                    self,
                                     compose_json.as_deref(),
                                     page_offset,
                                     count as usize,
@@ -595,108 +591,84 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // ID. Request version overrides must neither read its
                         // unpinned result nor replace it with a pinned result.
                         let has_vs_pin = !req.default_value_set_versions.is_empty();
+                        // The supplements whose property values the filters
+                        // read: the request's, this value set's, and the
+                        // global ones. When they change what the value set
+                        // holds, the stored expansion (keyed by the value
+                        // set alone) is neither read nor written.
+                        let mut supplements = SupplementWalk::of_request(
+                            self.property_supplements(&client).await?,
+                            &req.use_supplements,
+                        );
+                        let mut reads_supplements = false;
+                        if supplements.active() {
+                            supplements.scope.enter_stored(&vs_id);
+                            if let Some(compose) = compose_json
+                                .as_deref()
+                                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                            {
+                                reads_supplements = supplements
+                                    .bypasses_stored_expansion(&client, &compose)
+                                    .await?;
+                            }
+                        }
                         let bypass_persistent_cache = multi_version
                             || has_vs_pin
+                            || reads_supplements
                             || !req.force_system_versions.is_empty()
                             || !req.system_version_defaults.is_empty();
 
-                        // Single-flight in-memory cache (EX04 hot path — VSAC
-                        // URLs hit hundreds of times per 30s run). The OnceCell
-                        // collapses simultaneous misses onto one compute +
-                        // populate_cache, then warm-hit slices the cached Vec.
-                        let cache_key = build_url_cache_key(
-                            url,
-                            req.value_set_version.as_deref(),
-                            req.selected_value_set_id.as_deref(),
-                            &req.force_system_versions,
-                            &req.system_version_defaults,
-                            &req.default_value_set_versions,
-                        );
-                        let cache_eligible =
-                            req.hierarchical != Some(true) && !multi_version && !has_vs_pin;
-                        let cell = if cache_eligible {
-                            cache_cell(&self.inline_compose_cache, cache_key)
-                        } else {
-                            None
-                        };
-                        if let Some(cell) = cell.as_ref() {
-                            // Pre-borrow request fields into locals so the
-                            // `async move` closure captures the borrows (not the
-                            // owned `req`). `req` stays usable for the
-                            // `serve_from_cached(arc, &req)` call below.
-                            let force_sv = &req.force_system_versions;
-                            let sysv = &req.system_version_defaults;
-                            let defvs = &req.default_value_set_versions;
-                            let max_size = req.max_expansion_size;
-                            let client_ref = &mut client;
-                            let vs_id_ref = vs_id.as_str();
-                            let compose_json_ref = compose_json.as_deref();
-                            let arc = cell
-                                .get_or_try_init(|| async move {
-                                    let cached_rows = if bypass_persistent_cache {
-                                        Vec::new()
-                                    } else {
-                                        fetch_cache(&*client_ref, vs_id_ref).await?
-                                    };
-                                    let codes = if cached_rows.is_empty() {
-                                        let computed = compute_expansion(
-                                            &*client_ref,
-                                            compose_json_ref,
-                                            force_sv,
-                                            sysv,
-                                            defvs,
-                                        )
-                                        .await?;
-                                        enforce_cap(
-                                            &computed,
-                                            cap_enforced,
-                                            max_size,
-                                            /*implicit=*/ false,
-                                        )?;
-                                        if !bypass_persistent_cache {
-                                            populate_cache(client_ref, vs_id_ref, &computed)
-                                                .await?;
-                                        }
-                                        computed
-                                    } else {
-                                        cached_rows
-                                    };
-                                    Ok::<_, HtsError>(std::sync::Arc::new(codes))
-                                })
-                                .await?;
-                            return self
-                                .serve_cached_expansion(&client, cache_key, arc, &req, restriction)
-                                .await;
-                        }
-
-                        // Non-cacheable branch (multi_version / has_vs_pin /
-                        // hierarchical) OR cache at capacity: unprotected compute.
-                        let cached = if bypass_persistent_cache {
-                            Vec::new()
-                        } else {
-                            fetch_cache(&client, &vs_id).await?
-                        };
-                        if cached.is_empty() {
+                        // Shared in memory (EX04 hot path — VSAC URLs hit
+                        // hundreds of times per 30s run): simultaneous misses
+                        // collapse onto one compute + populate_cache.
+                        let key = shared_key
+                            .as_deref()
+                            .filter(|_| !multi_version && !has_vs_pin);
+                        let client = &mut client;
+                        let compute = async {
+                            if !bypass_persistent_cache {
+                                let cached = fetch_cache(client, &vs_id).await?;
+                                if !cached.is_empty() {
+                                    return Ok(cached);
+                                }
+                            }
                             let codes = compute_expansion(
-                                &client,
+                                client,
                                 compose_json.as_deref(),
                                 &req.force_system_versions,
                                 &req.system_version_defaults,
                                 &req.default_value_set_versions,
+                                load_limit,
+                                &mut supplements,
+                                budget,
                             )
                             .await?;
-                            enforce_cap(
-                                &codes,
-                                cap_enforced,
-                                req.max_expansion_size,
-                                /*implicit=*/ false,
-                            )?;
-                            if !bypass_persistent_cache {
-                                populate_cache(&mut client, &vs_id, &codes).await?;
+                            // An unpaged request over its cap writes nothing,
+                            // also when its text filter leaves few enough
+                            // codes to answer.
+                            let within_cap =
+                                enforce_cap(codes.len(), unpaged, req.max_expansion_size, false)
+                                    .is_ok();
+                            if within_cap
+                                && !bypass_persistent_cache
+                                && !supplements.applied()
+                                && !holds_a_code_in_two_versions(&codes)
+                            {
+                                populate_cache(client, &vs_id, &codes).await?;
                             }
-                            codes
-                        } else {
-                            cached
+                            Ok(codes)
+                        };
+                        match self
+                            .expand_shared(key, &req, /*implicit=*/ false, compute)
+                            .await?
+                        {
+                            Computed::Shared(key, codes) => {
+                                let form =
+                                    self.shared_form(client, key, codes, restriction).await?;
+                                shared = Some((form, /*implicit=*/ false));
+                                Vec::new()
+                            }
+                            Computed::Codes(codes) => codes,
                         }
                     }
                     Err(HtsError::NotFound(_)) if req.selected_value_set_id.is_none() => {
@@ -712,19 +684,17 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             &req.force_system_versions,
                             &req.system_version_defaults,
                             &req.default_value_set_versions,
+                            load_limit,
+                            &mut SupplementWalk::default(),
+                            budget,
                         )
                         .await?;
-                        if cap_enforced {
-                            if let Some(limit) = req.max_expansion_size {
-                                if codes.len() as u64 > u64::from(limit) {
-                                    return Err(HtsError::expansion_too_costly(
-                                        "Implicit ValueSet expansion",
-                                        codes.len(),
-                                        limit,
-                                    ));
-                                }
-                            }
-                        }
+                        enforce_cap(
+                            codes.len(),
+                            cap_enforced,
+                            req.max_expansion_size,
+                            /*implicit=*/ true,
+                        )?;
                         codes
                     }
                     Err(e) => return Err(e),
@@ -780,6 +750,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         let page_offset = req.offset.unwrap_or(0) as usize;
                         if let Some((page, total)) = compose_page_fast_pg(
                             &client,
+                            self,
                             Some(&compose_str),
                             page_offset,
                             count as usize,
@@ -835,6 +806,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         if let Some(system_id_isa) =
                             resolve_system_id_pg(&client, &cs_url_isa).await?
                         {
+                            ensure_closure_usable(&client, &system_id_isa).await?;
                             let limit = i64::from(req.count.unwrap());
                             let offset = i64::from(req.offset.unwrap_or(0));
 
@@ -849,16 +821,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             {
                                 c
                             } else {
-                                let total_row = client
-                                    .query_one(
-                                        "SELECT COUNT(*) FROM concept_closure \
-                                          WHERE system_id = $1 AND ancestor_code = $2",
-                                        &[&system_id_isa, &root_code_isa],
-                                    )
-                                    .await
-                                    .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-                                let c: i64 = total_row.get(0);
-                                let c = c.max(0) as u32;
+                                let c = count_descendants(&client, &system_id_isa, &root_code_isa)
+                                    .await?;
                                 closure_count_put(&system_id_isa, &root_code_isa, c);
                                 c
                             };
@@ -892,18 +856,21 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                       ORDER BY cc.descendant_code
                                       LIMIT $3 OFFSET $4"
                             };
-                            let rows = client
-                                .query(page_sql, &[&system_id_isa, &root_code_isa, &limit, &offset])
-                                .await
-                                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+                            let rows = query_closure(
+                                &client,
+                                Walk::Descendants,
+                                page_sql,
+                                &[&system_id_isa, &root_code_isa, &limit, &offset],
+                            )
+                            .await?;
 
                             let contains: Vec<ExpansionContains> = rows
                                 .into_iter()
-                                .map(|r| ExpansionContains {
+                                .map(|(code, display)| ExpansionContains {
                                     system: cs_url_isa.clone(),
                                     version: None,
-                                    code: r.get(0),
-                                    display: r.get(1),
+                                    code,
+                                    display,
                                     is_abstract: None,
                                     inactive: None,
                                     designations: vec![],
@@ -923,68 +890,49 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     }
                 }
 
-                // Single-flight inline-compose cache — EX02/05/06/07/08 POST
-                // identical inline composes per pool entry. The OnceCell
-                // collapses simultaneous misses onto one compute; warm-hit
-                // skips the recursive-CTE / pg_filter_is_a expansion entirely.
-                let cache_key = build_inline_cache_key(
-                    &compose_str,
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                    &contained_vec,
+                // Shared by compose + version pins — EX02/05/06/07/08 POST
+                // identical inline composes per pool entry. `tx-resource`
+                // fixtures can change what the compose resolves to.
+                // The supplements whose property values the filters read:
+                // the request's, this value set's, and the global ones.
+                let mut supplements = SupplementWalk::of_request(
+                    self.property_supplements(&client).await?,
+                    &req.use_supplements,
                 );
-                let cache_eligible = req.hierarchical != Some(true) && req.tx_resources.is_empty();
-                let cell = if cache_eligible {
-                    cache_cell(&self.inline_compose_cache, cache_key)
-                } else {
-                    None
-                };
-                if let Some(cell) = cell.as_ref() {
-                    let force_sv = &req.force_system_versions;
-                    let sysv = &req.system_version_defaults;
-                    let defvs = &req.default_value_set_versions;
-                    let max_size = req.max_expansion_size;
-                    let client_ref = &client;
-                    let compose_str_ref = compose_str.as_str();
-                    let contained_ref = contained_vec.as_slice();
-                    let arc = cell
-                        .get_or_try_init(|| async move {
-                            let codes = compute_expansion_with_contained(
-                                client_ref,
-                                Some(compose_str_ref),
-                                force_sv,
-                                sysv,
-                                defvs,
-                                contained_ref,
-                            )
-                            .await?;
-                            enforce_cap(&codes, cap_enforced, max_size, /*implicit=*/ false)?;
-                            Ok::<_, HtsError>(std::sync::Arc::new(codes))
-                        })
-                        .await?;
-                    return self
-                        .serve_cached_expansion(&client, cache_key, arc, &req, restriction)
-                        .await;
+                if supplements.active() {
+                    supplements.scope.enter_resource(vs);
                 }
-                // Non-cacheable branch (hierarchical / tx_resources) or
-                // cache at capacity: unprotected compute, no caching.
-                let codes = compute_expansion_with_contained(
-                    &client,
-                    Some(&compose_str),
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                    &contained_vec,
-                )
-                .await?;
-                enforce_cap(
-                    &codes,
-                    cap_enforced,
-                    req.max_expansion_size,
-                    /*implicit=*/ false,
-                )?;
-                codes
+                let compute = async {
+                    compute_expansion_with_contained(
+                        &client,
+                        Some(&compose_str),
+                        &req.force_system_versions,
+                        &req.system_version_defaults,
+                        &req.default_value_set_versions,
+                        &contained_vec,
+                        &req.tx_resources,
+                        load_limit,
+                        &mut supplements,
+                        budget,
+                    )
+                    .await
+                };
+                match self
+                    .expand_shared(
+                        shared_key.as_deref(),
+                        &req,
+                        /*implicit=*/ false,
+                        compute,
+                    )
+                    .await?
+                {
+                    Computed::Shared(key, codes) => {
+                        let form = self.shared_form(&client, key, codes, restriction).await?;
+                        shared = Some((form, /*implicit=*/ false));
+                        Vec::new()
+                    }
+                    Computed::Codes(codes) => codes,
+                }
             } else if let Some(pre) = vs.get("expansion").and_then(|e| e.get("contains")) {
                 // Inline VS carries only a pre-expanded `expansion.contains[]`
                 // — adopt it directly. Surfaces in `expansion-by-fragment`-style
@@ -992,6 +940,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 // TODO: parity — SQLite does NOT special-case this branch
                 // (returns empty for missing compose). Keep an eye on whether
                 // this causes a divergence; if so, revert.
+                pre_expanded = true;
                 let arr = pre.as_array().cloned().unwrap_or_default();
                 arr.into_iter()
                     .filter_map(|item| {
@@ -1024,21 +973,13 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             }
         };
 
-        let mut filtered: Vec<ExpansionContains> = if let Some(filter) = req.filter.as_deref() {
-            let lower = filter.to_lowercase();
-            all_codes
-                .into_iter()
-                .filter(|c| {
-                    c.code.to_lowercase().contains(&lower)
-                        || c.display
-                            .as_deref()
-                            .map(|d| d.to_lowercase().contains(&lower))
-                            .unwrap_or(false)
-                })
-                .collect()
-        } else {
-            all_codes
-        };
+        if let Some((codes, implicit)) = shared {
+            // The rest reads no database: let another expansion start, above
+            // all before this one waits for a filter slot.
+            drop(client);
+            drop(slot);
+            return page_shared(&self.filter_slots, codes, &req, implicit).await;
+        }
 
         // Suppress tree-building when the compose is fully enumerated — a
         // hand-curated explicit `concept[]` list shouldn't have its CS
@@ -1046,27 +987,33 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // requested it. The IG `parameters/parameters-expand-enum-*`
         // fixtures rely on this. Mirrors sqlite/value_set.rs:1144.
         //
-        // The restriction is applied here, to the whole list, before the
-        // total is taken and the page is cut: `total` is the size of the
-        // expansion the caller asked for, and `offset` / `count` walk it. A
-        // tree is built from every code and spliced afterwards, so that the
-        // children of a removed node move up instead of vanishing with it;
-        // its total is the number of codes that stay.
-        let dropped = if restriction.any() {
-            dropped_codes(&client, &filtered, restriction).await?
-        } else {
-            DroppedCodes::new()
-        };
+        // The restriction is applied to the whole list, before the total is
+        // taken and the page is cut: `total` is the size of the expansion the
+        // caller asked for, and `offset` / `count` walk it. A tree is built
+        // from every code and spliced afterwards, so that the children of a
+        // removed node move up instead of vanishing with it; its total is the
+        // number of codes that stay.
         if req.hierarchical == Some(true) && !compose_is_enumerated {
+            // Building the tree reads the database, so the slot and the
+            // connection are kept: the filter runs in that slot, and waits for
+            // no other one while it holds them.
+            let (_slot, filtered) = match req.filter.as_deref() {
+                Some(filter) => filter_in_slot(slot, all_codes, filter).await?,
+                None => (slot, all_codes),
+            };
             // A tree ignores count and offset and returns every code, so the
-            // cap applies even when count was sent (`cap_enforced` is false
-            // then, and the checks above let the full set through).
+            // cap applies even when count was sent.
             enforce_cap(
-                &filtered,
+                filtered.len(),
                 true,
                 req.max_expansion_size,
                 /*implicit=*/ false,
             )?;
+            let dropped = if restriction.any() {
+                dropped_codes(&client, &filtered, restriction).await?
+            } else {
+                DroppedCodes::new()
+            };
             let total = count_kept(&filtered, &dropped);
             let tree =
                 build_hierarchical_expansion(&client, filtered, req.max_expansion_size).await?;
@@ -1079,7 +1026,29 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             });
         }
 
-        retain_kept(&mut filtered, &dropped);
+        let mut kept = all_codes;
+        if restriction.any() {
+            let dropped = dropped_codes(&client, &kept, restriction).await?;
+            retain_kept(&mut kept, &dropped);
+        }
+        // The rest reads no database: let another expansion start, above all
+        // before this one waits for a filter slot.
+        drop(client);
+        drop(slot);
+        let filtered = match req.filter.as_deref() {
+            Some(filter) => filter_codes(&self.filter_slots, kept, filter).await?,
+            None => kept,
+        };
+        // Codes the caller sent already expanded were not expanded here: the
+        // cap does not apply to them.
+        if !takes_every_code(&req) && !pre_expanded {
+            enforce_cap(
+                filtered.len(),
+                unpaged,
+                req.max_expansion_size,
+                /*implicit=*/ false,
+            )?;
+        }
         let total = filtered.len() as u32;
         let offset = req.offset.unwrap_or(0) as usize;
         let count = req.count.map(|c| c as usize).unwrap_or(usize::MAX);
@@ -1117,6 +1086,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 "Missing required parameter: url (ValueSet canonical URL)".into(),
             )
         })?;
+        // Taken before the store is read.
+        let generation = self
+            .store_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
 
         // TODO: cache — port the per-instance response cache from SQLite
         // (validate_code_response_cache). The SQLite cache key folds in
@@ -1163,7 +1136,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             .await
         };
 
-        let (all_codes, compose_json_for_version): (Vec<ExpansionContains>, Option<String>) =
+        // `system|version` of the clauses that pin a code system version
+        // nobody has loaded.
+        let mut unknown_cs_versions: Vec<String> = Vec::new();
+        let (all_codes, compose_json_for_version): (Arc<Vec<ExpansionContains>>, Option<String>) =
             match resolution {
                 Ok((vs_id, compose_json)) => {
                     if let Some(response) = crate::bcp13::validate_stored_mimetypes_code(
@@ -1184,88 +1160,138 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         }
                     }
                     let saved = compose_json.clone();
-                    // Bypass the value_set_expansions cache when the compose
-                    // describes a multi-version overload (see expand path for
-                    // the same rationale).
-                    let multi_version = compose_has_multi_version_pins(compose_json.as_deref());
-                    // Also bypass when a default-valueset-version pin is in
-                    // effect — the cached expansion reflects the unpinned
-                    // resolution of any nested `compose.include[].valueSet[]`
-                    // refs (latest version), which would diverge from the
-                    // pinned version's content. Mirrors sqlite/value_set.rs:1318-1324.
-                    let has_vs_pin = !req.default_value_set_versions.is_empty();
-                    let cached = if multi_version || has_vs_pin {
-                        Vec::new()
-                    } else {
-                        fetch_cache(&client, &vs_id).await?
-                    };
-                    let codes = if cached.is_empty() {
-                        // ValidateCodeRequest doesn't carry the
-                        // force-system-version / system-version pins
-                        // (those are $expand-only request params), so
-                        // pass empty maps for those. The IG-level
-                        // interaction between validate-code and
-                        // force-system-version is handled separately via
-                        // the version-mismatch detector below.
-                        //
-                        // It DOES carry default_value_set_versions, which
-                        // controls how `compose.include[].valueSet[]` refs
-                        // are version-pinned during indirect resolution
-                        // (Cluster C). Without threading this, the
-                        // `valueset-version/coding-indirect-zero-pinned`
-                        // fixture regressed when indirect refs started
-                        // resolving — they'd always pick the latest VS
-                        // instead of honouring the request-side pin.
-                        // validate-code is allowed to expand against a VS
-                        // whose compose.include pins a CS-version that
-                        // doesn't resolve — the validate-code response path
-                        // emits its own UNKNOWN_CODESYSTEM_VERSION (no `_EXP`
-                        // suffix) issue. Convert the
-                        // `__UNKNOWN_CS_VERSION_EXP__` sentinel raised by
-                        // compute_expansion into an empty include contribution
-                        // here so the sentinel only escapes through the
-                        // `$expand` handler (which renders the 4xx
-                        // OperationOutcome with UNKNOWN_CODESYSTEM_VERSION_EXP
-                        // the IG version/vs-expand-v-wb fixtures expect).
-                        // Mirrors sqlite/value_set.rs:1318-1357.
-                        let _slot = match self.expansion_slots.try_acquire() {
-                            Some(slot) => slot,
-                            None => {
-                                drop(client);
-                                let slot = self.expansion_slots.acquire().await?;
-                                client = self.pool.get().await.map_err(|e| {
-                                    HtsError::StorageError(format!(
-                                        "Pool error: {}",
-                                        error_chain(&e)
-                                    ))
-                                })?;
-                                slot
-                            }
-                        };
-                        let empty: HashMap<String, String> = HashMap::new();
-                        let codes = match compute_expansion(
-                            &client,
-                            compose_json.as_deref(),
-                            &empty,
-                            &empty,
-                            &req.default_value_set_versions,
-                        )
-                        .await
-                        {
-                            Ok(c) => c,
-                            Err(HtsError::NotFound(msg))
-                                if msg.starts_with("__UNKNOWN_CS_VERSION_EXP__:") =>
-                            {
-                                Vec::new()
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        if !multi_version && !has_vs_pin {
-                            populate_cache(&mut client, &vs_id, &codes).await?;
-                        }
+                    let budget = &RowBudget::new(self.max_compose_rows);
+                    // The supplements the request asks for decide what a
+                    // filter on a supplement's property selects.
+                    let mut stored_key =
+                        stored_expansion_key(generation, &vs_id, &req.default_value_set_versions);
+                    for asked in &req.use_supplements {
+                        stored_key.push('\u{0}');
+                        stored_key.push_str(asked);
+                    }
+                    let codes = if let Some(codes) = budget.stored(&stored_key) {
                         codes
                     } else {
-                        cached
+                        budget.ensure_request_rows_left()?;
+                        // Bypass the value_set_expansions cache when the compose
+                        // describes a multi-version overload (see expand path for
+                        // the same rationale).
+                        let multi_version = compose_has_multi_version_pins(compose_json.as_deref());
+                        // Also bypass when a default-valueset-version pin is in
+                        // effect — the cached expansion reflects the unpinned
+                        // resolution of any nested `compose.include[].valueSet[]`
+                        // refs (latest version), which would diverge from the
+                        // pinned version's content. Mirrors sqlite/value_set.rs:1318-1324.
+                        let has_vs_pin = !req.default_value_set_versions.is_empty();
+                        // The supplements whose property values the filters
+                        // read, as `expand` has them: a value set whose codes
+                        // they change is computed, and is not kept.
+                        let mut supplements = SupplementWalk::of_request(
+                            self.property_supplements(&client).await?,
+                            &req.use_supplements,
+                        );
+                        let mut reads_supplements = false;
+                        if supplements.active() {
+                            supplements.scope.enter_stored(&vs_id);
+                            if let Some(compose) = compose_json
+                                .as_deref()
+                                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                            {
+                                reads_supplements = supplements
+                                    .bypasses_stored_expansion(&client, &compose)
+                                    .await?;
+                            }
+                        }
+                        let cached = if multi_version || has_vs_pin || reads_supplements {
+                            Vec::new()
+                        } else {
+                            fetch_cache(&client, &vs_id).await?
+                        };
+                        let codes = if cached.is_empty() {
+                            // ValidateCodeRequest doesn't carry the
+                            // force-system-version / system-version pins
+                            // (those are $expand-only request params), so
+                            // pass empty maps for those. The IG-level
+                            // interaction between validate-code and
+                            // force-system-version is handled separately via
+                            // the version-mismatch detector below.
+                            //
+                            // It DOES carry default_value_set_versions, which
+                            // controls how `compose.include[].valueSet[]` refs
+                            // are version-pinned during indirect resolution
+                            // (Cluster C). Without threading this, the
+                            // `valueset-version/coding-indirect-zero-pinned`
+                            // fixture regressed when indirect refs started
+                            // resolving — they'd always pick the latest VS
+                            // instead of honouring the request-side pin.
+                            // validate-code is allowed to expand against a VS
+                            // whose compose.include pins a CS-version that
+                            // doesn't resolve — the validate-code response path
+                            // emits its own UNKNOWN_CODESYSTEM_VERSION (no `_EXP`
+                            // suffix) issue. Convert the
+                            // `__UNKNOWN_CS_VERSION_EXP__` sentinel raised by
+                            // compute_expansion into an empty include contribution
+                            // here so the sentinel only escapes through the
+                            // `$expand` handler (which renders the 4xx
+                            // OperationOutcome with UNKNOWN_CODESYSTEM_VERSION_EXP
+                            // the IG version/vs-expand-v-wb fixtures expect).
+                            // Mirrors sqlite/value_set.rs:1318-1357.
+                            let _slot = match self.expansion_slots.try_acquire() {
+                                Some(slot) => slot,
+                                None => {
+                                    drop(client);
+                                    let slot = self.expansion_slots.acquire().await?;
+                                    client = self.pool.get().await.map_err(|e| {
+                                        HtsError::StorageError(format!(
+                                            "Pool error: {}",
+                                            error_chain(&e)
+                                        ))
+                                    })?;
+                                    slot
+                                }
+                            };
+                            let (codes, unknown) = match compute_expansion_for_validation(
+                                &client,
+                                compose_json.as_deref(),
+                                &req.default_value_set_versions,
+                                self.load_limit(None),
+                                &mut supplements,
+                                budget,
+                            )
+                            .await
+                            {
+                                Ok(found) => found,
+                                Err(HtsError::NotFound(msg))
+                                    if msg.starts_with("__UNKNOWN_CS_VERSION_EXP__:") =>
+                                {
+                                    (Vec::new(), Vec::new())
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            // A set with a clause that could not be read is
+                            // not the whole set: it is not kept.
+                            if !multi_version
+                                && !has_vs_pin
+                                && !reads_supplements
+                                && !supplements.applied()
+                                && unknown.is_empty()
+                                && !holds_a_code_in_two_versions(&codes)
+                            {
+                                populate_cache(&mut client, &vs_id, &codes).await?;
+                            }
+                            unknown_cs_versions = unknown;
+                            codes
+                        } else {
+                            budget.charge_request(cached.len())?;
+                            cached
+                        };
+                        let codes = Arc::new(codes);
+                        // Nor for the other items of the request: each of them has
+                        // to report the versions that are missing.
+                        if unknown_cs_versions.is_empty() {
+                            budget.keep_stored(stored_key, &codes);
+                        }
+                        codes
                     };
                     (codes, saved)
                 }
@@ -1289,6 +1315,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     if let Some((cs_url, pattern)) = parse_fhir_vs_url(&url) {
                         let found = validate_fhir_vs(
                             &client,
+                            &self.code_case_flags,
                             &cs_url,
                             &pattern,
                             &req.code,
@@ -1306,7 +1333,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         };
                         let inactive_in_cs = if found.is_none() {
                             match req.system.as_deref() {
-                                Some(s) => is_concept_inactive(&client, s, &req.code).await,
+                                Some(s) => {
+                                    is_concept_inactive_any_case(&client, s, &req.code).await
+                                }
                                 None => false,
                             }
                         } else {
@@ -1324,11 +1353,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Some(s) => cs_version_for_msg(&client, s).await,
                             None => None,
                         };
-                        let cs_is_fragment = match req.system.as_deref() {
-                            Some(s) => {
-                                cs_content_for_url(&client, s).await.as_deref() == Some("fragment")
-                            }
-                            None => false,
+                        let cs_content = match req.system.as_deref() {
+                            Some(s) => cs_content_for_url(&client, s).await,
+                            None => None,
                         };
                         let vs_version_owned = selected_vs_version.clone();
                         return finish_validate_code_response(
@@ -1346,7 +1373,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             cs_version.as_deref(),
                             req.version.as_deref(),
                             req.lenient_display_validation.unwrap_or(false),
-                            cs_is_fragment,
+                            cs_content.as_deref(),
                             None,
                             None,
                         );
@@ -1361,6 +1388,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             let pattern = FhirVsPattern::AllConcepts;
                             let found = validate_fhir_vs(
                                 &client,
+                                &self.code_case_flags,
                                 &cs_url,
                                 &pattern,
                                 &req.code,
@@ -1380,7 +1408,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             };
                             let inactive_in_cs = if found.is_none() {
                                 match req.system.as_deref() {
-                                    Some(s) => is_concept_inactive(&client, s, &req.code).await,
+                                    Some(s) => {
+                                        is_concept_inactive_any_case(&client, s, &req.code).await
+                                    }
                                     None => false,
                                 }
                             } else {
@@ -1398,12 +1428,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 Some(s) => cs_version_for_msg(&client, s).await,
                                 None => None,
                             };
-                            let cs_is_fragment = match req.system.as_deref() {
-                                Some(s) => {
-                                    cs_content_for_url(&client, s).await.as_deref()
-                                        == Some("fragment")
-                                }
-                                None => false,
+                            let cs_content = match req.system.as_deref() {
+                                Some(s) => cs_content_for_url(&client, s).await,
+                                None => None,
                             };
                             let vs_version_owned = selected_vs_version.clone();
                             return finish_validate_code_response(
@@ -1421,7 +1448,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 cs_version.as_deref(),
                                 req.version.as_deref(),
                                 req.lenient_display_validation.unwrap_or(false),
-                                cs_is_fragment,
+                                cs_content.as_deref(),
                                 None,
                                 None,
                             );
@@ -1441,103 +1468,6 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 }
                 Err(e) => return Err(e),
             };
-
-        // Version mismatch detection: verify the caller's version (when
-        // supplied) against stored CS versions and the VS include pin. Also
-        // fires when the caller supplies no version but the VS pins a version
-        // that doesn't exist in the DB. Skipped on the `?fhir_vs` short-circuit
-        // paths above (those already `return`ed).
-        //
-        // Location strings depend on which FHIR input form was used (mirrors
-        // `sqlite/value_set.rs:1747-1754`). Tx-ecosystem fixtures pin the
-        // location/expression to "system" / "version" for bare `code` input,
-        // "CodeableConcept.coding[0].*" for CodeableConcept, and "Coding.*"
-        // otherwise.
-        let (version_loc, system_loc) = match req.input_form.as_deref() {
-            Some("code") => ("version", "system"),
-            Some("codeableConcept") => (
-                "CodeableConcept.coding[0].version",
-                "CodeableConcept.coding[0].system",
-            ),
-            _ => ("Coding.version", "Coding.system"),
-        };
-        let vs_version_for_mismatch = selected_vs_version.clone();
-        let mismatch = if let Some(system) = req.system.as_deref() {
-            // Short-circuit when the system itself isn't loaded — caller-facing
-            // unknown-system messaging is handled elsewhere.
-            if !code_system_exists_inline(&client, system).await {
-                None
-            } else if let Some(req_ver) = req
-                .version
-                .as_deref()
-                .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
-            {
-                detect_cs_version_mismatch(
-                    &client,
-                    system,
-                    req_ver,
-                    compose_json_for_version.as_deref(),
-                    vs_version_for_mismatch.as_deref(),
-                    version_loc,
-                    system_loc,
-                )
-                .await
-            } else if req.version.is_none() {
-                // Caller supplied no version → check whether the VS include
-                // pins a version that doesn't exist in the DB.
-                detect_vs_pin_unknown(
-                    &client,
-                    system,
-                    compose_json_for_version.as_deref(),
-                    system_loc,
-                )
-                .await
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some((issues, caused_by, echo_version)) = mismatch {
-            let mut texts: Vec<&str> = issues
-                .iter()
-                .filter(|i| i.severity == "error")
-                .map(|i| i.text.as_str())
-                .collect();
-            texts.sort_unstable();
-            let message = texts.join("; ");
-            // Echo the code's display from the underlying CS even when the
-            // requested version is wrong — tx-ecosystem fixtures expect the
-            // \`display\` parameter on mismatch responses (the concept itself
-            // is still discoverable, only the version is unknown).
-            let system_unwrapped = req.system.clone().unwrap();
-            let sql = format!(
-                "SELECT c.display FROM concepts c \
-                 JOIN code_systems s ON s.id = c.system_id \
-                 WHERE s.url = $1 AND c.code = $2 \
-                 ORDER BY {} LIMIT 1",
-                crate::backends::cs_precedence_order_by("s")
-            );
-            let display = client
-                .query_opt(&sql, &[&system_unwrapped, &req.code])
-                .await
-                .ok()
-                .flatten()
-                .and_then(|r| r.get::<_, Option<String>>(0));
-            return Ok(ValidateCodeResponse {
-                result: false,
-                message: Some(message),
-                display,
-                system: Some(system_unwrapped),
-                cs_version: echo_version,
-                inactive: None,
-                issues,
-                caused_by_unknown_system: caused_by,
-                concept_status: None,
-                normalized_code: None,
-            });
-        }
 
         // Search the expansion for the requested code.
         // TODO: parity — overload pattern (same (system, code) at multiple
@@ -1573,8 +1503,18 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     .collect()
             };
             let mut ci_filtered: Vec<&ExpansionContains> = Vec::new();
+            // An entry counts only when it is the concept the request means:
+            // its code is how the code system stores the code sent. A code
+            // system that has the code as sent as a concept of its own (`M`
+            // next to `m`), or several other spellings of it, gives no such
+            // entry, and the code is not in the value set (#4130).
             for c in ci_candidates {
-                if cs_is_case_insensitive(&client, &c.system).await {
+                if cs_is_case_insensitive(&client, &c.system).await
+                    && super::code_case::stored_spelling_in_url(&client, &c.system, &req.code)
+                        .await
+                        .as_deref()
+                        == Some(c.code.as_str())
+                {
                     ci_filtered.push(c);
                 }
             }
@@ -1684,6 +1624,17 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 .map(|c| (*c).clone());
             if let Some(c) = exact_clone {
                 Some(c)
+            } else if candidates.len() == 1
+                && include_pins_version(
+                    compose_json_for_version.as_deref(),
+                    &candidates[0].system,
+                    req_v,
+                )
+            {
+                // The value set includes this very version and does not have
+                // the code in it (an exclude that names the version took it
+                // out): the same code in another version is another member.
+                None
             } else if candidates.len() == 1 {
                 let single = candidates.into_iter().next().cloned();
                 let code_at_req = if let Some(c) = single.as_ref() {
@@ -1734,6 +1685,136 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             }
         };
 
+        // Version mismatch detection: verify the caller's version (when
+        // supplied) against stored CS versions and the VS include pin. Also
+        // fires when the caller supplies no version but the VS pins a version
+        // that doesn't exist in the DB. Skipped on the `?fhir_vs` short-circuit
+        // paths above (those already `return`ed).
+        //
+        // Location strings depend on which FHIR input form was used (mirrors
+        // `sqlite/value_set.rs:1747-1754`). Tx-ecosystem fixtures pin the
+        // location/expression to "system" / "version" for bare `code` input,
+        // "CodeableConcept.coding[0].*" for CodeableConcept, and "Coding.*"
+        // otherwise.
+        let (version_loc, system_loc) = match req.input_form.as_deref() {
+            Some("code") => ("version", "system"),
+            Some("codeableConcept") => (
+                "CodeableConcept.coding[0].version",
+                "CodeableConcept.coding[0].system",
+            ),
+            _ => ("Coding.version", "Coding.system"),
+        };
+        let vs_version_for_mismatch = selected_vs_version.clone();
+        let mismatch = if let Some(system) = req.system.as_deref() {
+            // Short-circuit when the system itself isn't loaded — caller-facing
+            // unknown-system messaging is handled elsewhere.
+            if !code_system_exists_inline(&client, system).await {
+                None
+            } else if let Some(req_ver) = req
+                .version
+                .as_deref()
+                .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
+            {
+                detect_cs_version_mismatch(
+                    &client,
+                    system,
+                    req_ver,
+                    compose_json_for_version.as_deref(),
+                    vs_version_for_mismatch.as_deref(),
+                    version_loc,
+                    system_loc,
+                )
+                .await
+            } else if req.version.is_none() {
+                // Caller supplied no version → check whether the VS include
+                // pins a version that doesn't exist in the DB.
+                detect_vs_pin_unknown(
+                    &client,
+                    system,
+                    &req.code,
+                    compose_json_for_version.as_deref(),
+                    &unknown_cs_versions,
+                    found.is_some(),
+                    system_loc,
+                )
+                .await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((issues, caused_by, echo_version)) = mismatch {
+            let mut texts: Vec<&str> = issues
+                .iter()
+                .filter(|i| i.severity == "error")
+                .map(|i| i.text.as_str())
+                .collect();
+            texts.sort_unstable();
+            let message = texts.join("; ");
+            // Echo the code's display from the underlying CS even when the
+            // requested version is wrong — tx-ecosystem fixtures expect the
+            // `display` parameter on mismatch responses (the concept itself
+            // is still discoverable, only the version is unknown).
+            let system_unwrapped = req.system.clone().unwrap();
+            let sql = format!(
+                "SELECT c.display FROM concepts c \
+                 JOIN code_systems s ON s.id = c.system_id \
+                 WHERE s.url = $1 AND c.code = $2 \
+                 ORDER BY {} LIMIT 1",
+                crate::backends::cs_precedence_order_by("s")
+            );
+            // The display of the code as the value set has it comes first:
+            // it is the one of the version the value set uses.
+            // Then the one of the version the caller names, then the one of
+            // the default version. A caller that names no version gets here
+            // only when the value set pins a version nobody has loaded: no
+            // version was used, so there is no display to show.
+            let display = match (
+                found.as_ref().and_then(|c| c.display.clone()),
+                req_ver_exact,
+            ) {
+                (Some(display), _) => Some(display),
+                (None, _) if req.version.is_none() => None,
+                (None, exact) => {
+                    let at_version = match exact {
+                        Some(version) => {
+                            pg_lookup_cs_display(
+                                &client,
+                                &system_unwrapped,
+                                Some(version),
+                                &req.code,
+                            )
+                            .await
+                        }
+                        None => None,
+                    };
+                    match at_version {
+                        Some(display) => Some(display),
+                        None => client
+                            .query_opt(&sql, &[&system_unwrapped, &req.code])
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|r| r.get::<_, Option<String>>(0)),
+                    }
+                }
+            };
+            return Ok(ValidateCodeResponse {
+                result: false,
+                message: Some(message),
+                display,
+                system: Some(system_unwrapped),
+                cs_version: echo_version,
+                inactive: None,
+                issues,
+                caused_by_unknown_system: caused_by,
+                concept_status: None,
+                normalized_code: None,
+            });
+        }
+
         // When compose.inactive=false the VS excludes inactive concepts.
         // The expansion may have been computed without applying this filter
         // (the cache path doesn't honour it), so apply it here: when the
@@ -1766,6 +1847,23 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // is inactive.
         let left_out_as_inactive = in_value_set_definition && found.is_none();
 
+        // When the caller names an exact version, the display is the one of
+        // that version of the code system: the expansion may have been made
+        // from another one (a wildcard include resolved to the latest).
+        // Mirrors the SQLite backend.
+        let found = match (found, req_ver_exact) {
+            (Some(mut concept), Some(ver)) => {
+                let system = req.system.as_deref().unwrap_or(concept.system.as_str());
+                if let Some(display) =
+                    pg_lookup_cs_display(&client, system, Some(ver), &req.code).await
+                {
+                    concept.display = Some(display);
+                }
+                Some(concept)
+            }
+            (found, _) => found,
+        };
+
         let system_for_msg: Option<String> = req
             .system
             .clone()
@@ -1781,7 +1879,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         };
         let inactive_in_cs = if found.is_none() {
             match req.system.as_deref() {
-                Some(s) => is_concept_inactive(&client, s, &req.code).await,
+                Some(s) => is_concept_inactive_any_case(&client, s, &req.code).await,
                 None => false,
             }
         } else {
@@ -1795,11 +1893,24 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         } else {
             false
         };
+        // A caller that names no version is asked about the version the
+        // value set takes its codes of that system from, when that is one
+        // version (a value set that only imports one pinned to it, say).
+        let implied_version: Option<String> = match (req.system.as_deref(), &req.version) {
+            (Some(s), None) if found.is_none() => {
+                crate::backends::single_version_in_value_set(&all_codes, s)
+            }
+            _ => None,
+        };
         let code_unknown_in_cs_at_version = if found.is_none() {
             match (req.system.as_deref(), req.version.as_deref()) {
                 (Some(s), Some(v)) if !v.contains(".x") && v != "x" => {
                     !is_code_in_cs_at_version(&client, s, v, &req.code).await
                 }
+                (Some(s), None) => match implied_version.as_deref() {
+                    Some(v) => !is_code_in_cs_at_version(&client, s, v, &req.code).await,
+                    None => false,
+                },
                 _ => false,
             }
         } else {
@@ -1830,7 +1941,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         .filter(|v| !v.contains(".x") && *v != "x")
                         .map(str::to_string);
                     let from_found = found.as_ref().and_then(|c| c.version.clone());
-                    match from_req.or(from_found) {
+                    match from_req.or(from_found).or_else(|| implied_version.clone()) {
                         Some(v) => Some(v),
                         None => cs_version_for_msg(&client, s).await,
                     }
@@ -1839,9 +1950,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None => None,
         };
         let vs_version_owned = selected_vs_version.clone();
-        let cs_is_fragment = match system_for_msg.as_deref() {
-            Some(s) => cs_content_for_url(&client, s).await.as_deref() == Some("fragment"),
-            None => false,
+        let cs_content = match system_for_msg.as_deref() {
+            Some(s) => cs_content_for_url(&client, s).await,
+            None => None,
         };
         // Echo display lookup: when the caller didn't provide a display but
         // the code lives in the underlying CS, look it up from `concepts` so
@@ -1857,6 +1968,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None
         };
 
+        let unchecked_display = found.is_none() && !code_unknown_in_cs && req.display.is_some();
         let mut response = finish_validate_code_response(
             found,
             &req.code,
@@ -1872,12 +1984,17 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             cs_version.as_deref(),
             req.version.as_deref(),
             req.lenient_display_validation.unwrap_or(false),
-            cs_is_fragment,
+            cs_content.as_deref(),
             cs_display_lookup.as_deref(),
             normalized_code.as_deref(),
         )?;
         if inactive_in_cs && !left_out_as_inactive {
             crate::backends::forget_not_active_rule(&mut response);
+        }
+        // A display the caller supplied is not echoed for a code that is not
+        // in the value set: it has not been checked.
+        if unchecked_display {
+            response.display = cs_display_lookup;
         }
         Ok(response)
     }
@@ -2064,14 +2181,21 @@ async fn fetch_cache(
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let rows = client
         .query(
-            "SELECT system_url, code, display, version
+            "SELECT system_url, code, display, version, ord
              FROM value_set_expansions
              WHERE value_set_id = $1
-             ORDER BY system_url, code",
+             ORDER BY ord NULLS FIRST",
             &[&vs_id],
         )
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    // Stored before the order was: a miss, so that it is stored again.
+    if rows
+        .first()
+        .is_some_and(|row| row.get::<_, Option<i32>>(4).is_none())
+    {
+        return Ok(Vec::new());
+    }
 
     Ok(rows
         .into_iter()
@@ -2143,14 +2267,13 @@ fn compose_is_enumerated_json(compose_json: Option<&str>) -> bool {
 ///
 /// Mirrors `sqlite/value_set.rs:compose_has_multi_version_pins`.
 fn compose_has_multi_version_pins(compose_json: Option<&str>) -> bool {
-    let cj = match compose_json {
-        Some(s) => s,
-        None => return false,
-    };
-    let compose: serde_json::Value = match serde_json::from_str(cj) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
+    compose_json
+        .and_then(|cj| serde_json::from_str(cj).ok())
+        .is_some_and(|compose| multi_version_pins(&compose))
+}
+
+/// [`compose_has_multi_version_pins`] for a compose already parsed.
+fn multi_version_pins(compose: &serde_json::Value) -> bool {
     let mut by_system: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     for key in ["include", "exclude"] {
         if let Some(arr) = compose.get(key).and_then(|v| v.as_array()) {
@@ -2171,15 +2294,126 @@ fn compose_has_multi_version_pins(compose_json: Option<&str>) -> bool {
     by_system.values().any(|s| s.len() > 1)
 }
 
+impl PostgresTerminologyBackend {
+    /// How many concepts one expansion may load on a server configured for
+    /// expansions of `configured_size` codes. Not the limit of the request:
+    /// a caller can raise that one. The same with and without `count`: a page
+    /// is cut from the whole expansion.
+    fn load_limit(&self, configured_size: Option<u32>) -> usize {
+        let allowed = configured_size.map_or(0, |size| (size as usize).saturating_mul(100));
+        self.expansion_load_limit.max(allowed)
+    }
+
+    /// Runs `compute` for `req`, under `key` when the result may be shared
+    /// with other requests. The request's own result is refused here over its
+    /// cap, unless a text filter or a restriction is still to be applied to it;
+    /// a shared one is answered by [`page_shared`].
+    async fn expand_shared<'k>(
+        &self,
+        key: Option<&'k str>,
+        req: &ExpandRequest,
+        implicit: bool,
+        compute: impl Future<Output = Result<Vec<ExpansionContains>, HtsError>>,
+    ) -> Result<Computed<'k>, HtsError> {
+        let cap_enforced = req.count.is_none() && takes_every_code(req);
+        let Some(key) = key else {
+            let codes = compute.await?;
+            enforce_cap(codes.len(), cap_enforced, req.max_expansion_size, implicit)?;
+            return Ok(Computed::Codes(codes));
+        };
+        let codes = self
+            .inline_compose_cache
+            .get_or_compute(key, compute)
+            .await?;
+        Ok(Computed::Shared(key, codes))
+    }
+
+    /// The form of the shared expansion `codes`, kept under `key`, that a
+    /// request with `restriction` is answered from; see [`page_shared`].
+    ///
+    /// An unrestricted request is a page of `codes`. A restricted one
+    /// (`activeOnly`, `excludeNotForUI`) is a page of the restricted form of
+    /// the same expansion, which is built once from `codes` and kept under
+    /// its own key, so that its total and every page of it come from one
+    /// list and later requests need no database round trip.
+    async fn shared_form(
+        &self,
+        client: &tokio_postgres::Client,
+        key: &str,
+        codes: Arc<CompactExpansion>,
+        restriction: ExpansionRestriction,
+    ) -> Result<Arc<CompactExpansion>, HtsError> {
+        if !restriction.any() {
+            return Ok(codes);
+        }
+        let restrict = async {
+            let mut kept = codes.to_vec();
+            let dropped = dropped_codes(client, &kept, restriction).await?;
+            retain_kept(&mut kept, &dropped);
+            Ok(kept)
+        };
+        self.inline_compose_cache
+            .get_or_derive(&restriction.variant_key(key), (key, &codes), restrict)
+            .await
+    }
+}
+
+/// Whether `req` asks for every code of the expansion: neither a text filter
+/// nor a restriction leaves any out.
+fn takes_every_code(req: &ExpandRequest) -> bool {
+    req.filter.is_none() && !ExpansionRestriction::of(req).any()
+}
+
+/// The page of `codes` that `req` asks for. Without `count` it is refused when
+/// more codes than the cap are left by the text filter.
+fn page_within_cap(
+    codes: &CompactExpansion,
+    req: &ExpandRequest,
+    implicit: bool,
+) -> Result<ExpandResponse, HtsError> {
+    let (None, Some(limit), Some(filter)) = (req.count, req.max_expansion_size, &req.filter) else {
+        enforce_cap(
+            codes.len(),
+            req.count.is_none(),
+            req.max_expansion_size,
+            implicit,
+        )?;
+        return Ok(codes.page(req));
+    };
+    // One pass counts every match and builds no more of them than the cap,
+    // which is all of them when the answer is not refused.
+    let answer = codes.page(&ExpandRequest {
+        filter: Some(filter.clone()),
+        offset: req.offset,
+        count: Some(limit),
+        ..Default::default()
+    });
+    let total = answer.total.unwrap_or_default() as usize;
+    enforce_cap(total, true, req.max_expansion_size, implicit)?;
+    Ok(answer)
+}
+
+/// What [`PostgresTerminologyBackend::expand_shared`] hands back.
+enum Computed<'k> {
+    /// A full expansion shared with other requests, and its cache key.
+    Shared(&'k str, Arc<CompactExpansion>),
+    /// The request's own full expansion, still to be filtered and paged.
+    Codes(Vec<ExpansionContains>),
+}
+
 /// Compute an expansion from the raw `compose_json`. Entry point used by
 /// `expand` and `validate_code` callers — sets up the recursion context
-/// (depth 0, empty `visited` set).
+/// (depth 0, a fresh [`ExpansionWalk`]).
+#[allow(clippy::too_many_arguments)]
 async fn compute_expansion(
     client: &tokio_postgres::Client,
     compose_json: Option<&str>,
     force_system_versions: &HashMap<String, String>,
     system_version_defaults: &HashMap<String, String>,
     default_value_set_versions: &HashMap<String, String>,
+    load_limit: usize,
+    supplements: &mut SupplementWalk,
+    budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     compute_expansion_with_contained(
         client,
@@ -2188,6 +2422,10 @@ async fn compute_expansion(
         system_version_defaults,
         default_value_set_versions,
         &[],
+        &[],
+        load_limit,
+        supplements,
+        budget,
     )
     .await
 }
@@ -2198,6 +2436,7 @@ async fn compute_expansion(
 /// have the full inline VS body in hand (the `expand` inline-VS branch and
 /// the `validate_code` inline-VS branch when forwarding to the inline
 /// validator). Mirrors the SQLite `InlineResolutionContext` / Cluster 5c.
+#[allow(clippy::too_many_arguments)]
 async fn compute_expansion_with_contained(
     client: &tokio_postgres::Client,
     compose_json: Option<&str>,
@@ -2205,7 +2444,12 @@ async fn compute_expansion_with_contained(
     system_version_defaults: &HashMap<String, String>,
     default_value_set_versions: &HashMap<String, String>,
     contained: &[serde_json::Value],
+    tx_resources: &[serde_json::Value],
+    load_limit: usize,
+    supplements: &mut SupplementWalk,
+    budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    budget.ensure_request_rows_left()?;
     // Index the ValueSets that have a compose; the first of an id wins.
     let mut contained_by_id = HashMap::new();
     for (id, value_set) in contained_value_sets(contained) {
@@ -2213,7 +2457,40 @@ async fn compute_expansion_with_contained(
             contained_by_id.entry(id).or_insert(value_set);
         }
     }
-    compute_expansion_inner(
+    // The `tx-resource` ValueSets go into the same index under their
+    // canonical: `url|version`, and `url` for the highest version (as
+    // `TxValueSets` picks it). An id is never a canonical, so the two do not
+    // collide. A reference is looked up here before the store, as on SQLite.
+    let tx_value_sets = TxValueSets::new(tx_resources);
+    let versioned: Vec<(String, &serde_json::Value)> = tx_resources
+        .iter()
+        .filter(|r| r["resourceType"].as_str() == Some("ValueSet"))
+        .filter_map(|r| {
+            let (url, version) = (r["url"].as_str()?, r["version"].as_str()?);
+            let value_set = tx_value_sets.get(url, Some(version))?;
+            Some((format!("{url}|{version}"), value_set))
+        })
+        .collect();
+    for (canonical, value_set) in &versioned {
+        contained_by_id
+            .entry(canonical.as_str())
+            .or_insert(*value_set);
+    }
+    for r in tx_resources {
+        if let Some(url) = r["url"].as_str() {
+            if let Some(value_set) = tx_value_sets.get(url, None) {
+                contained_by_id.entry(url).or_insert(value_set);
+            }
+        }
+    }
+    let mut walk = ExpansionWalk {
+        visited: HashSet::new(),
+        chain: Vec::new(),
+        work: ExpansionBudget::with_limit(load_limit),
+        unknown_cs_versions: None,
+        supplements: std::mem::take(supplements),
+    };
+    let codes = compute_expansion_inner(
         client,
         compose_json,
         force_system_versions,
@@ -2221,25 +2498,77 @@ async fn compute_expansion_with_contained(
         default_value_set_versions,
         &contained_by_id,
         0,
-        &mut ExpansionWalk::default(),
+        &mut walk,
+        budget,
     )
-    .await
+    .await;
+    *supplements = walk.supplements;
+    codes
+}
+
+/// The codes a stored compose selects, for validating a code against it, and
+/// the `system|version` of every clause whose pinned code system version
+/// nobody has loaded. Such a clause selects nothing here; see
+/// [`ExpansionWalk::unknown_cs_versions`].
+async fn compute_expansion_for_validation(
+    client: &tokio_postgres::Client,
+    compose_json: Option<&str>,
+    default_value_set_versions: &HashMap<String, String>,
+    load_limit: usize,
+    supplements: &mut SupplementWalk,
+    budget: &RowBudget,
+) -> Result<(Vec<ExpansionContains>, Vec<String>), HtsError> {
+    budget.ensure_request_rows_left()?;
+    let none: HashMap<String, String> = HashMap::new();
+    let mut walk = ExpansionWalk {
+        visited: HashSet::new(),
+        chain: Vec::new(),
+        work: ExpansionBudget::with_limit(load_limit),
+        unknown_cs_versions: Some(Vec::new()),
+        supplements: std::mem::take(supplements),
+    };
+    let codes = compute_expansion_inner(
+        client,
+        compose_json,
+        &none,
+        &none,
+        default_value_set_versions,
+        &HashMap::new(),
+        0,
+        &mut walk,
+        budget,
+    )
+    .await;
+    *supplements = walk.supplements;
+    Ok((codes?, walk.unknown_cs_versions.unwrap_or_default()))
 }
 
 /// State of one walk down the `valueSet[]` references of a compose.
-#[derive(Default)]
 struct ExpansionWalk {
     /// References being expanded, for cycle detection.
     visited: HashSet<String>,
-    /// Work done for the whole request.
-    budget: ExpansionBudget,
+    /// The same references in the order they were followed, for the message
+    /// of a circular reference.
+    chain: Vec<String>,
+    /// Codes gathered so far, reused ones included. The rows read are counted
+    /// apart, by the [`RowBudget`] of the evaluation.
+    work: ExpansionBudget,
+    /// `Some` while a code is being validated: a clause that pins a code
+    /// system version nobody has loaded then contributes no codes and adds
+    /// its `system|version` here, instead of failing the whole walk as it
+    /// does for `$expand`. The clauses of a compose are a union, so the
+    /// other clauses can still answer.
+    unknown_cs_versions: Option<Vec<String>>,
+    /// The supplements whose property values the filters read.
+    supplements: SupplementWalk,
 }
 
 /// Recursive worker for `compute_expansion`. `depth` and `walk` thread
-/// through `compose.include[].valueSet[]` references (Cluster C). The
+/// through `compose.include[].valueSet[]` references (Cluster C), and `budget`
+/// counts the rows read for the whole evaluation. The
 /// reference handling intersects every referenced VS expansion (mirroring
 /// FHIR R5 §4.9.5) with any local system/concept/filter base set on the
-/// same include. Cycle detection raises `HtsError::VsInvalid`; depth >= 4
+/// same include. Cycle detection raises `HtsError::CyclicValueSet`; depth >= 4
 /// emits a warning and skips the nested ref. Mirrors
 /// `sqlite/value_set.rs:expand_includes_per_clause` (3220-3354) +
 /// `resolve_vs_reference` (2944-3058).
@@ -2253,6 +2582,7 @@ fn compute_expansion_inner<'a>(
     contained: &'a HashMap<&'a str, &'a serde_json::Value>,
     depth: u8,
     walk: &'a mut ExpansionWalk,
+    budget: &'a RowBudget,
 ) -> futures::future::BoxFuture<'a, Result<Vec<ExpansionContains>, HtsError>> {
     Box::pin(compute_expansion_inner_body(
         client,
@@ -2263,6 +2593,7 @@ fn compute_expansion_inner<'a>(
         contained,
         depth,
         walk,
+        budget,
     ))
 }
 
@@ -2276,15 +2607,21 @@ async fn compute_expansion_inner_body(
     contained: &HashMap<&str, &serde_json::Value>,
     depth: u8,
     walk: &mut ExpansionWalk,
+    budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let Some(raw) = compose_json else {
         return Ok(vec![]);
     };
 
-    walk.budget.charge_bytes(raw.len())?;
-    let compose: serde_json::Value = serde_json::from_str(raw)
+    walk.work.charge_bytes(raw.len())?;
+    let mut compose: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| HtsError::Internal(format!("Failed to parse compose_json: {e}")))?;
     ecl::check_compose_focus_budget(&compose)?;
+    // Filters on a property that a supplement in use declares are marked:
+    // `apply_compose_filters_pg` evaluates those over the code system and
+    // the supplement. With no such supplement this reads nothing.
+    walk.supplements.mark(client, &mut compose, budget).await?;
+    let compose = compose;
 
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
@@ -2302,10 +2639,12 @@ async fn compute_expansion_inner_body(
         // are intersected with the ref expansions. When the include has only
         // valueSet[] entries, the result is the intersection of the refs.
         if vs_refs_present {
-            if depth >= 4 {
+            budget.note_reference_depth(depth);
+            if depth >= MAX_REFERENCE_DEPTH {
                 tracing::warn!(
                     "Max ValueSet include depth (4) reached; skipping nested valueSet references"
                 );
+                budget.charge(0)?;
                 continue;
             }
 
@@ -2328,12 +2667,13 @@ async fn compute_expansion_inner_body(
                 system_version_defaults,
                 default_value_set_versions,
                 contained,
+                budget,
                 &mut memo,
             )
             .await?;
             for (idx, expansion) in expansions.iter().enumerate() {
                 let mut set: HashSet<(String, String)> = HashSet::new();
-                for c in &expansion.codes {
+                for c in expansion.codes.iter() {
                     let key = (c.system.clone(), c.code.clone());
                     display_index
                         .entry(key.clone())
@@ -2375,6 +2715,7 @@ async fn compute_expansion_inner_body(
                     contained,
                     depth + 1,
                     walk,
+                    budget,
                 )
                 .await?;
                 let mut bs: HashSet<(String, String)> = HashSet::new();
@@ -2422,7 +2763,10 @@ async fn compute_expansion_inner_body(
 
         let system_url = match inc["system"].as_str() {
             Some(s) if !s.is_empty() => s,
-            _ => continue,
+            _ => {
+                budget.charge(0)?;
+                continue;
+            }
         };
         // Override order (mirrors `operations/expand.rs` + SQLite):
         //   force_system_versions[url] > include.version > system_version_defaults[url]
@@ -2459,6 +2803,14 @@ async fn compute_expansion_inner_body(
                         .map(|r| r.get::<_, bool>(0))
                         .unwrap_or(false);
                     if any_row {
+                        if let Some(unknown) = walk.unknown_cs_versions.as_mut() {
+                            let canonical = format!("{system_url}|{inc_ver}");
+                            if !unknown.contains(&canonical) {
+                                unknown.push(canonical);
+                            }
+                            budget.charge(0)?;
+                            continue;
+                        }
                         let all_versions = cs_all_stored_versions(client, system_url).await;
                         let valid_str = format_valid_versions_msg(&all_versions);
                         let text = format!(
@@ -2476,6 +2828,7 @@ async fn compute_expansion_inner_body(
                     inc_version,
                     "Skipping unknown code system in ValueSet compose"
                 );
+                budget.charge(0)?;
                 continue;
             }
         };
@@ -2487,15 +2840,37 @@ async fn compute_expansion_inner_body(
         // and feed `used-codesystem` deduplication in `operations/expand.rs`.
         // Mirrors the SQLite `cs_version.clone()` writes in
         // `sqlite/value_set.rs:compute_expansion_with_versions`.
-        let cs_version: Option<String> = client
+        // The same statement reads what the code system says about case,
+        // for the codes of this clause (below).
+        let cs_row = client
             .query_opt(
-                "SELECT version FROM code_systems WHERE id = $1",
+                "SELECT version, content, resource_json->>'caseSensitive' \
+                 FROM code_systems WHERE id = $1",
                 &[&system_id],
             )
             .await
             .ok()
-            .flatten()
-            .and_then(|r| r.get::<_, Option<String>>(0));
+            .flatten();
+        let cs_version: Option<String> =
+            cs_row.as_ref().and_then(|r| r.get::<_, Option<String>>(0));
+
+        // Codes this clause writes in another case than a code system that
+        // is not case sensitive stores them are read as the stored codes
+        // from here on: enumerated concepts and filter values alike (#4130).
+        // A supplement has the case rule of its code system, which is read
+        // separately.
+        let case_sensitive = cs_row
+            .as_ref()
+            .filter(|r| r.get::<_, Option<String>>(1).as_deref() != Some("supplement"))
+            .map(|r| {
+                crate::backends::code_case::stated_or_known(
+                    system_url,
+                    super::code_case::stated(r.get::<_, Option<String>>(2)),
+                )
+            });
+        let respelled_inc =
+            super::code_case::respelled_clause(client, &system_id, inc, case_sensitive).await?;
+        let inc = respelled_inc.as_ref().unwrap_or(inc);
 
         // ── Filter-only include fast path ───────────────────────────────
         // When the include carries `filter[]` but no explicit `concept[]`,
@@ -2511,9 +2886,9 @@ async fn compute_expansion_inner_body(
             && inc["filter"].as_array().is_some_and(|a| !a.is_empty())
         {
             if let Some(mut filtered) =
-                apply_compose_filters_pg(client, system_url, &system_id, inc).await?
+                apply_compose_filters_pg(client, system_url, &system_id, inc, budget).await?
             {
-                walk.budget.charge_codes(filtered.len())?;
+                walk.work.charge_codes(filtered.len())?;
                 for item in &mut filtered {
                     item.version = cs_version.clone();
                 }
@@ -2526,31 +2901,41 @@ async fn compute_expansion_inner_body(
         // by enumerating the whole CodeSystem.
         let mut candidates: Vec<ExpansionContains> =
             if let Some(explicit_codes) = inc["concept"].as_array() {
-                let mut out = Vec::with_capacity(explicit_codes.len());
-                for entry in explicit_codes {
-                    let code = match entry["code"].as_str() {
-                        Some(c) => c.to_owned(),
-                        None => continue,
-                    };
-
-                    // Drop codes that don't actually exist in the CS — the
-                    // IG `simple-expand-enum-bad` fixture asserts that an
-                    // unknown code in compose.include[].concept[] is
-                    // silently filtered out of the expansion rather than
-                    // surfacing as a phantom entry. Mirrors the SQLite
-                    // INNER JOIN at sqlite/value_set.rs:3441-3470.
-                    let row = match client
-                        .query_opt(
-                            "SELECT display FROM concepts WHERE system_id = $1 AND code = $2",
-                            &[&system_id, &code],
+                // Drop codes that don't actually exist in the CS — the
+                // IG `simple-expand-enum-bad` fixture asserts that an
+                // unknown code in compose.include[].concept[] is
+                // silently filtered out of the expansion rather than
+                // surfacing as a phantom entry. Mirrors the SQLite
+                // INNER JOIN at sqlite/value_set.rs:3441-3470.
+                //
+                // One statement per `ENUMERATED_CODES_PER_STATEMENT` listed
+                // codes, not one per code: a value set that lists 5,000
+                // codes is 5 statements.
+                let listed: Vec<&str> = explicit_codes
+                    .iter()
+                    .filter_map(|entry| entry["code"].as_str())
+                    .collect();
+                let mut displays: HashMap<String, Option<String>> =
+                    HashMap::with_capacity(listed.len());
+                for codes in listed.chunks(ENUMERATED_CODES_PER_STATEMENT) {
+                    let rows = client
+                        .query(
+                            "SELECT code, display FROM concepts \
+                             WHERE system_id = $1 AND code = ANY($2)",
+                            &[&system_id, &codes],
                         )
                         .await
-                        .map_err(|e| HtsError::StorageError(error_chain(&e)))?
-                    {
-                        Some(r) => r,
-                        None => continue,
+                        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+                    for row in rows {
+                        displays.insert(row.get(0), row.get(1));
+                    }
+                }
+                let mut out = Vec::with_capacity(listed.len());
+                for code in listed {
+                    let Some(display) = displays.get(code).cloned() else {
+                        continue;
                     };
-                    let display: Option<String> = row.get(0);
+                    let code = code.to_owned();
 
                     out.push(ExpansionContains {
                         system: system_url.to_owned(),
@@ -2581,8 +2966,9 @@ async fn compute_expansion_inner_body(
                 // column. Mirrors sqlite/value_set.rs:3547-3556.
                 let code_rows = client
                     .query(
-                        "SELECT code, display FROM concepts WHERE system_id = $1 ORDER BY id",
-                        &[&system_id],
+                        "SELECT code, display FROM concepts WHERE system_id = $1
+                          ORDER BY id LIMIT $2",
+                        &[&system_id, &walk.work.row_limit()],
                     )
                     .await
                     .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
@@ -2603,16 +2989,19 @@ async fn compute_expansion_inner_body(
                     .collect()
             };
 
-        walk.budget.charge_codes(candidates.len())?;
+        walk.work.charge_codes(candidates.len())?;
 
         // Phase B: narrow by `compose.include[].filter[]` (ANDed). Filters
         // operate on the underlying CodeSystem; we intersect each filter's
-        // matching code set against `candidates`.
-        if let Some(filtered) =
-            apply_compose_filters_pg(client, system_url, &system_id, inc).await?
-        {
-            let keep: HashSet<String> = filtered.into_iter().map(|c| c.code).collect();
-            candidates.retain(|c| keep.contains(&c.code));
+        // matching code set against `candidates`. The clause is charged once:
+        // for its filters when it has any, else for its candidates.
+        match apply_compose_filters_pg(client, system_url, &system_id, inc, budget).await? {
+            None => budget.charge(candidates.len())?,
+            Some(filtered) => {
+                walk.work.charge_codes(filtered.len())?;
+                let keep: HashSet<String> = filtered.into_iter().map(|c| c.code).collect();
+                candidates.retain(|c| keep.contains(&c.code));
+            }
         }
 
         included.extend(candidates);
@@ -2633,36 +3022,8 @@ async fn compute_expansion_inner_body(
     // versionsMatch=false detection mirrors sqlite/value_set.rs:3140-3169 —
     // looks for a `valueset-expansion-parameter` extension on `compose` whose
     // inner `name=versionsMatch, value=false`.
-    let versions_match_false = compose
-        .get("extension")
-        .and_then(|e| e.as_array())
-        .map(|exts| {
-            exts.iter().any(|ext| {
-                let url_match = ext.get("url").and_then(|u| u.as_str())
-                    == Some("http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter");
-                if !url_match {
-                    return false;
-                }
-                let inner = ext.get("extension").and_then(|e| e.as_array());
-                let mut name: Option<&str> = None;
-                let mut value: Option<&str> = None;
-                if let Some(arr) = inner {
-                    for sub in arr {
-                        match sub.get("url").and_then(|u| u.as_str()) {
-                            Some("name") => {
-                                name = sub.get("valueCode").and_then(|v| v.as_str());
-                            }
-                            Some("value") => {
-                                value = sub.get("valueString").and_then(|v| v.as_str());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                name == Some("versionsMatch") && value == Some("false")
-            })
-        })
-        .unwrap_or(false);
+    let versions_match = crate::backends::compose_parameters::versions_match(&compose);
+    let versions_match_false = versions_match == Some(false);
 
     let excludes = compose["exclude"].as_array().unwrap_or(&empty_arr);
     let mut denied: HashSet<(String, String)> = HashSet::new();
@@ -2679,10 +3040,12 @@ async fn compute_expansion_inner_body(
         // local system condition, the ref intersection is further narrowed
         // by the local set.
         if exc_vs_refs_present {
-            if depth >= 4 {
+            budget.note_reference_depth(depth);
+            if depth >= MAX_REFERENCE_DEPTH {
                 tracing::warn!(
                     "Max ValueSet exclude depth (4) reached; skipping nested valueSet references"
                 );
+                budget.charge(0)?;
                 continue;
             }
             let mut ref_sets: Vec<HashSet<(String, String)>> = Vec::new();
@@ -2695,14 +3058,16 @@ async fn compute_expansion_inner_body(
                 system_version_defaults,
                 default_value_set_versions,
                 contained,
+                budget,
                 &mut memo,
             )
             .await?;
             for resolved in &expansions {
-                let mut set = HashSet::new();
-                for c in &resolved.codes {
-                    set.insert((c.system.clone(), c.code.clone()));
-                }
+                let set = resolved
+                    .codes
+                    .iter()
+                    .map(|c| (c.system.clone(), c.code.clone()))
+                    .collect();
                 ref_sets.push(set);
             }
             let mut intersected: HashSet<(String, String)> = match ref_sets.first() {
@@ -2733,6 +3098,7 @@ async fn compute_expansion_inner_body(
                     contained,
                     depth + 1,
                     walk,
+                    budget,
                 )
                 .await?;
                 let local_set: HashSet<(String, String)> =
@@ -2751,7 +3117,25 @@ async fn compute_expansion_inner_body(
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        // As for an include: the codes this clause writes are read in the
+        // spelling of its code system (#4130). Only a clause that writes a
+        // code with a letter in it reads anything for this.
+        let respelled_exc = if exc_system.is_empty()
+            || crate::backends::code_case::clause_codes_once(exc).is_empty()
+        {
+            None
+        } else {
+            let exc_forced = force_system_versions.get(&exc_system).map(String::as_str);
+            let exc_def = system_version_defaults.get(&exc_system).map(String::as_str);
+            let exc_version = exc_forced.or(exc["version"].as_str()).or(exc_def);
+            match resolve_compose_system_id(client, &exc_system, exc_version).await? {
+                Some(id) => super::code_case::respelled_clause(client, &id, exc, None).await?,
+                None => None,
+            }
+        };
+        let exc = respelled_exc.as_ref().unwrap_or(exc);
         if let Some(codes) = exc["concept"].as_array() {
+            budget.charge(codes.len())?;
             for entry in codes {
                 if let Some(code) = entry["code"].as_str() {
                     match &exc_version_pin {
@@ -2796,7 +3180,8 @@ async fn compute_expansion_inner_body(
                 // none, expand the entire CodeSystem (whole-system exclude).
                 let codes_to_deny: Vec<String> = if has_exc_filter {
                     let filtered =
-                        apply_compose_filters_pg(client, &exc_system, &exc_system_id, exc).await?;
+                        apply_compose_filters_pg(client, &exc_system, &exc_system_id, exc, budget)
+                            .await?;
                     filtered
                         .unwrap_or_default()
                         .into_iter()
@@ -2805,14 +3190,15 @@ async fn compute_expansion_inner_body(
                 } else {
                     let rows = client
                         .query(
-                            "SELECT code FROM concepts WHERE system_id = $1",
-                            &[&exc_system_id],
+                            "SELECT code FROM concepts WHERE system_id = $1 LIMIT $2",
+                            &[&exc_system_id, &walk.work.row_limit()],
                         )
                         .await
                         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+                    budget.charge(rows.len())?;
                     rows.into_iter().map(|r| r.get::<_, String>(0)).collect()
                 };
-                walk.budget.charge_codes(codes_to_deny.len())?;
+                walk.work.charge_codes(codes_to_deny.len())?;
                 for code in codes_to_deny {
                     match (&exc_version_pin, versions_match_false) {
                         (Some(v), true) => {
@@ -2827,10 +3213,19 @@ async fn compute_expansion_inner_body(
                         }
                     }
                 }
+            } else {
+                budget.charge(0)?;
             }
         }
     }
 
+    // A value set that says `versionsMatch=true` asks for every exclude to
+    // apply whatever the version, a listed code included.
+    if versions_match == Some(true) {
+        for (system, _version, code) in &denied_versioned {
+            denied.insert((system.clone(), code.clone()));
+        }
+    }
     if !denied.is_empty()
         || !denied_versioned.is_empty()
         || (versions_match_false && !denied_whole_system_versioned.is_empty())
@@ -2860,7 +3255,9 @@ async fn compute_expansion_inner_body(
     // An expansion is a set: a code that two includes both bring in is in it
     // once. Done here, where every include has been expanded, so each caller
     // (and each cache filled from the result) counts and pages the same list.
-    dedupe_expansion(&mut included);
+    if may_list_twice(includes) {
+        dedupe_expansion(&mut included);
+    }
 
     Ok(included)
 }
@@ -2877,12 +3274,14 @@ async fn pg_expand_clause_refs<'r>(
     system_version_defaults: &HashMap<String, String>,
     default_value_set_versions: &HashMap<String, String>,
     contained: &HashMap<&str, &serde_json::Value>,
+    budget: &RowBudget,
     memo: &mut RefMemo<'r>,
 ) -> Result<Vec<Arc<RefExpansion>>, HtsError> {
-    for ref_url in memo.missing(clause) {
+    let missing = memo.missing(clause);
+    for &ref_url in &missing {
         tokio::task::yield_now().await;
-        walk.budget.charge_reference()?;
-        let codes = pg_resolve_vs_reference(
+        walk.work.charge_reference()?;
+        let codes = pg_expand_vs_reference(
             client,
             ref_url,
             depth,
@@ -2891,18 +3290,52 @@ async fn pg_expand_clause_refs<'r>(
             system_version_defaults,
             default_value_set_versions,
             contained,
+            budget,
         )
         .await?;
         // This backend only logs the warnings of an expansion.
         let warnings = Vec::new();
         memo.store(ref_url, RefExpansion { codes, warnings });
     }
-    memo.use_clause(clause, &mut walk.budget, &mut Vec::new())
+    let expansions = memo.use_clause(clause, &mut walk.work, &mut Vec::new())?;
+    // The different references of the clause, in the order of `expansions`.
+    let mut seen = HashSet::new();
+    let references = clause["valueSet"].as_array().into_iter().flatten();
+    let references = references
+        .filter_map(|r| r.as_str())
+        .filter(|r| seen.insert(*r));
+    let missing: HashSet<&str> = missing.into_iter().collect();
+    for (ref_url, expansion) in references.zip(&expansions) {
+        if !missing.contains(ref_url)
+            && pg_reuse_vs_reference(client, ref_url, depth, walk, budget)
+                .await?
+                .is_none()
+        {
+            budget.charge(expansion.codes.len())?;
+        }
+    }
+    Ok(expansions)
+}
+
+/// The expansion of the reference `ref_url` when this evaluation has resolved
+/// it before, where the supplements that matter to it were asked for alike.
+/// What the value sets on the way ask for is read only when a filter below
+/// the reference could read a supplement.
+async fn pg_reuse_vs_reference(
+    client: &tokio_postgres::Client,
+    ref_url: &str,
+    depth: u8,
+    walk: &mut ExpansionWalk,
+    budget: &RowBudget,
+) -> Result<Option<Arc<Vec<ExpansionContains>>>, HtsError> {
+    let needed = budget.reuse_depends_on_supplements(ref_url);
+    let asked = walk.supplements.asked_here(client, needed).await?;
+    budget.reuse_reference(ref_url, depth, &asked)
 }
 
 /// Resolve a `compose.include[].valueSet[]` reference to its expansion.
 ///
-/// - Bubbles `HtsError::VsInvalid` when the URL is already in `visited` —
+/// - Bubbles `HtsError::CyclicValueSet` when the URL is already in `visited` —
 ///   cycles are reported as hard errors so the operations layer can render
 ///   the FHIR-spec OperationOutcome (4xx). Mirrors sqlite/value_set.rs:2952-2980.
 /// - Honours an explicit `|version` suffix on the ref, falling back to a
@@ -2914,6 +3347,66 @@ async fn pg_expand_clause_refs<'r>(
 ///   `contained[]` array. The matched contained VS's compose is then
 ///   expanded recursively — same code path as a stored VS reference but
 ///   without a DB lookup.
+/// - A reference resolved before in the same evaluation is answered from
+///   `budget`, without reading its rows again.
+#[allow(clippy::too_many_arguments)]
+async fn pg_expand_vs_reference(
+    client: &tokio_postgres::Client,
+    ref_url: &str,
+    depth: u8,
+    walk: &mut ExpansionWalk,
+    force_system_versions: &HashMap<String, String>,
+    system_version_defaults: &HashMap<String, String>,
+    default_value_set_versions: &HashMap<String, String>,
+    contained: &HashMap<&str, &serde_json::Value>,
+    budget: &RowBudget,
+) -> Result<Arc<Vec<ExpansionContains>>, HtsError> {
+    if walk.visited.contains(ref_url) {
+        let mut chain: Vec<&str> = walk.chain.iter().map(String::as_str).collect();
+        chain.push(ref_url);
+        return Err(HtsError::circular_reference(&chain));
+    }
+    if let Some(known) = pg_reuse_vs_reference(client, ref_url, depth, walk, budget).await? {
+        // The caller gathers its codes again, along another path.
+        walk.work.charge_codes(known.len())?;
+        return Ok(known);
+    }
+    let outer = budget.enter_reference(ref_url, depth)?;
+    walk.visited.insert(ref_url.to_owned());
+    walk.chain.push(ref_url.to_owned());
+    // What the value set entered asks for applies to it and to what it
+    // imports, not to the value set that imports it: the scope is put back
+    // on the way out.
+    let scope_outside = walk.supplements.scope.clone();
+    let codes = pg_resolve_vs_reference(
+        client,
+        ref_url,
+        depth,
+        walk,
+        force_system_versions,
+        system_version_defaults,
+        default_value_set_versions,
+        contained,
+        budget,
+    )
+    .await;
+    walk.supplements.scope = scope_outside;
+    walk.visited.remove(ref_url);
+    walk.chain.pop();
+    let codes = Arc::new(codes?);
+    if codes.is_empty() {
+        budget.charge(0)?;
+    }
+    let asked = walk
+        .supplements
+        .asked_here(client, budget.consulted_supplements())
+        .await?;
+    budget.keep_reference(ref_url, depth, outer, &codes, true, &asked);
+    Ok(codes)
+}
+
+/// Resolves a reference for [`pg_expand_vs_reference`], which has checked
+/// that `ref_url` is not being resolved already.
 #[allow(clippy::too_many_arguments)]
 async fn pg_resolve_vs_reference(
     client: &tokio_postgres::Client,
@@ -2924,14 +3417,8 @@ async fn pg_resolve_vs_reference(
     system_version_defaults: &HashMap<String, String>,
     default_value_set_versions: &HashMap<String, String>,
     contained: &HashMap<&str, &serde_json::Value>,
+    budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
-    if walk.visited.contains(ref_url) {
-        return Err(HtsError::VsInvalid(format!(
-            "Cyclic reference detected when excluding {ref_url} via [{ref_url}]"
-        )));
-    }
-    walk.visited.insert(ref_url.to_owned());
-
     if let Some(id) = ref_url.strip_prefix('#') {
         // Look up the matching contained ValueSet and recurse into its
         // compose. Mirrors sqlite/value_set.rs:lookup_compose +
@@ -2940,7 +3427,10 @@ async fn pg_resolve_vs_reference(
             .get(id)
             .and_then(|r| r.get("compose"))
             .map(|c| c.to_string());
-        let result = if let Some(compose) = compose_str {
+        if let (true, Some(value_set)) = (walk.supplements.active(), contained.get(id)) {
+            walk.supplements.scope.enter_resource(value_set);
+        }
+        return if let Some(compose) = compose_str {
             compute_expansion_inner(
                 client,
                 Some(&compose),
@@ -2950,6 +3440,7 @@ async fn pg_resolve_vs_reference(
                 contained,
                 depth + 1,
                 walk,
+                budget,
             )
             .await
         } else {
@@ -2959,8 +3450,6 @@ async fn pg_resolve_vs_reference(
             );
             Ok(vec![])
         };
-        walk.visited.remove(ref_url);
-        return result;
     }
 
     let (bare_url, ref_version) = match ref_url.split_once('|') {
@@ -2972,46 +3461,73 @@ async fn pg_resolve_vs_reference(
         .or_else(|| default_value_set_versions.get(bare_url).cloned());
     let pin_was_explicit = ref_version.is_some() || effective_version.is_some();
 
-    let result =
-        match resolve_value_set_versioned(client, bare_url, effective_version.as_deref(), None)
-            .await
+    // A ValueSet the request supplies as a `tx-resource` comes before the
+    // store. A version must match exactly.
+    let tx_key = match effective_version.as_deref() {
+        Some(version) => format!("{bare_url}|{version}"),
+        None => bare_url.to_owned(),
+    };
+    let tx_compose = contained
+        .get(tx_key.as_str())
+        .and_then(|r| r.get("compose"))
+        .map(|c| c.to_string());
+    if let Some(compose) = tx_compose {
+        if let (true, Some(value_set)) = (walk.supplements.active(), contained.get(tx_key.as_str()))
         {
-            Ok((_ref_vs_id, ref_compose)) => {
-                // Recurse — the bypass for the cache mirrors compute_expansion's
-                // own multi-version handling implicitly; for ref expansion the
-                // cache is fine but we pay re-compute cost here for simplicity.
-                compute_expansion_inner(
-                    client,
-                    ref_compose.as_deref(),
-                    force_system_versions,
-                    system_version_defaults,
-                    default_value_set_versions,
-                    contained,
-                    depth + 1,
-                    walk,
-                )
-                .await
-            }
-            Err(e) => {
-                // Explicit version pin that doesn't resolve must surface as a
-                // hard NotFound (mirrors SQLite valueset-version/expand-indirect-
-                // expand-zero-pinned-wrong fixture). Otherwise, warn and
-                // contribute an empty set so a missing optional ref doesn't
-                // collapse the whole expansion.
-                if pin_was_explicit && matches!(e, HtsError::NotFound(_)) {
-                    Err(e)
-                } else {
-                    tracing::warn!(
-                        ref_url,
-                        "Referenced ValueSet not found; excluded from expansion"
-                    );
-                    Ok(vec![])
-                }
-            }
-        };
+            walk.supplements.scope.enter_resource(value_set);
+        }
+        return compute_expansion_inner(
+            client,
+            Some(&compose),
+            force_system_versions,
+            system_version_defaults,
+            default_value_set_versions,
+            contained,
+            depth + 1,
+            walk,
+            budget,
+        )
+        .await;
+    }
 
-    walk.visited.remove(ref_url);
-    result
+    match resolve_value_set_versioned(client, bare_url, effective_version.as_deref(), None).await {
+        Ok((ref_vs_id, ref_compose)) => {
+            if walk.supplements.active() {
+                walk.supplements.scope.enter_stored(&ref_vs_id);
+            }
+            // Recurse — the bypass for the cache mirrors compute_expansion's
+            // own multi-version handling implicitly; for ref expansion the
+            // cache is fine but we pay re-compute cost here for simplicity.
+            compute_expansion_inner(
+                client,
+                ref_compose.as_deref(),
+                force_system_versions,
+                system_version_defaults,
+                default_value_set_versions,
+                contained,
+                depth + 1,
+                walk,
+                budget,
+            )
+            .await
+        }
+        Err(e) => {
+            // Explicit version pin that doesn't resolve must surface as a
+            // hard NotFound (mirrors SQLite valueset-version/expand-indirect-
+            // expand-zero-pinned-wrong fixture). Otherwise, warn and
+            // contribute an empty set so a missing optional ref doesn't
+            // collapse the whole expansion.
+            if pin_was_explicit && matches!(e, HtsError::NotFound(_)) {
+                Err(e)
+            } else {
+                tracing::warn!(
+                    ref_url,
+                    "Referenced ValueSet not found; excluded from expansion"
+                );
+                Ok(vec![])
+            }
+        }
+    }
 }
 
 /// Apply `compose.include[].filter[]` (or `compose.exclude[].filter[]`) to
@@ -3034,11 +3550,82 @@ async fn pg_resolve_vs_reference(
 /// `generalizes`, and comma-separated `in` / `not-in`. Unknown ops (e.g.
 /// `exists`) emit a `tracing::warn!` and contribute an empty set to the AND,
 /// which collapses the include.
+///
+/// Every set read for a filter is charged to `budget`. Once the intersection
+/// is empty the remaining filters read nothing; an invalid one is still
+/// reported, and each distinct `regex` pattern is compiled only once for that.
 async fn apply_compose_filters_pg(
     client: &tokio_postgres::Client,
     system_url: &str,
     system_id: &str,
     inc: &serde_json::Value,
+    budget: &RowBudget,
+) -> Result<Option<Vec<ExpansionContains>>, HtsError> {
+    let Some((rest, marked)) = supplement_filters::split_marked(inc) else {
+        return apply_code_system_filters_pg(client, system_url, system_id, inc, budget).await;
+    };
+    // The filters that read supplements are evaluated one by one: what the
+    // code system selects for the filter, by the statements every filter
+    // uses, with the codes the supplements select added to it (or, for a
+    // filter that selects what does not match, taken out of it). The clause
+    // selects the codes that pass all of its filters.
+    let mut result: Option<Vec<ExpansionContains>> = match rest {
+        Some(rest) => {
+            apply_code_system_filters_pg(client, system_url, system_id, &rest, budget).await?
+        }
+        None => None,
+    };
+    for filter in &marked {
+        let alone = supplement_filters::clause_with_filter(inc, &filter.filter);
+        let mut selected =
+            apply_code_system_filters_pg(client, system_url, system_id, &alone, budget)
+                .await?
+                .unwrap_or_default();
+        // An `exists` filter with a value that is no boolean was refused
+        // just above, so every filter here has a test.
+        if let Some((test, negated)) = filter.test() {
+            let by_supplements =
+                stored_supplements::supplement_codes(client, system_id, filter, &test).await?;
+            // Rows read for the filter, like those of the code system.
+            budget.charge(by_supplements.len())?;
+            if negated {
+                selected.retain(|c| !by_supplements.contains(&c.code));
+            } else {
+                let have: HashSet<&str> = selected.iter().map(|c| c.code.as_str()).collect();
+                let missing: Vec<&str> = by_supplements
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|code| !have.contains(code))
+                    .collect();
+                let added = stored_supplements::concepts(client, system_id, &missing).await?;
+                selected.extend(
+                    added
+                        .into_iter()
+                        .map(|(code, display)| filter_match(system_url, code, display)),
+                );
+                selected.sort_by(|a, b| a.code.cmp(&b.code));
+            }
+        }
+        result = Some(match result {
+            Some(mut previous) => {
+                let keep: HashSet<&str> = selected.iter().map(|c| c.code.as_str()).collect();
+                previous.retain(|c| keep.contains(c.code.as_str()));
+                previous
+            }
+            None => selected,
+        });
+    }
+    Ok(result)
+}
+
+/// [`apply_compose_filters_pg`] for a clause none of whose filters reads a
+/// supplement: the filters are evaluated over the code system alone.
+async fn apply_code_system_filters_pg(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    system_id: &str,
+    inc: &serde_json::Value,
+    budget: &RowBudget,
 ) -> Result<Option<Vec<ExpansionContains>>, HtsError> {
     let filters_raw = match inc["filter"].as_array() {
         Some(f) if !f.is_empty() => f,
@@ -3095,8 +3682,28 @@ async fn apply_compose_filters_pg(
         .collect();
     let filters: &[serde_json::Value] = &filters_owned;
 
+    // One hierarchy filter alone stays in the order the closure is read in:
+    // pages of such an expansion are also read straight from the closure, in
+    // the database's collation, which need not order codes by their bytes.
+    if let [f] = filters {
+        let op = f["op"].as_str().unwrap_or("");
+        let value = f["value"].as_str().unwrap_or("");
+        if matches!(op, "is-a" | "descendent-of") {
+            let matches = pg_filter_is_a(client, system_url, system_id, value).await?;
+            return Ok(Some(
+                matches
+                    .into_iter()
+                    .filter(|(code, _)| op == "is-a" || code != value)
+                    .map(|(code, display)| filter_match(system_url, code, display))
+                    .collect(),
+            ));
+        }
+    }
+
     let mut result: Option<HashSet<String>> = None;
     let mut display_map: HashMap<String, Option<String>> = HashMap::new();
+    // `regex` patterns already found valid while the result was empty.
+    let mut checked_patterns: HashSet<&str> = HashSet::new();
 
     for f in filters {
         let property = f["property"].as_str().unwrap_or("");
@@ -3111,9 +3718,49 @@ async fn apply_compose_filters_pg(
 
         // Filters on a property with a built-in meaning, and `exists`
         // filters: one statement each (see `backends::known_properties`).
-        let known_matches = match known_filter_predicate_pg(client, system_id, property, op, value)
-            .await?
+        let known = known_filter_predicate_pg(client, system_id, property, op, value).await?;
+
+        if result.as_ref().is_some_and(HashSet::is_empty) {
+            // Nothing else awaits here and the caller sets the number of
+            // filters: yield so the request timeout can drop this future.
+            tokio::task::yield_now().await;
+            if known.is_none() && !(op == "regex" && checked_patterns.contains(value)) {
+                check_pg_filter(system_url, op, value)?;
+                if op == "regex" {
+                    checked_patterns.insert(value);
+                }
+            }
+            continue;
+        }
+
+        // The values of an `in` / `not-in` list; a single value otherwise.
+        let values: Vec<&str> = if value.contains(',') && matches!(op, "in" | "not-in") {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .collect()
+        } else {
+            vec![value]
+        };
+
+        // `!=` / `not-in` on a set that is already narrowed: take away what
+        // matches instead of reading the rest of the code system.
+        if let Some(prev) = result.as_mut()
+            && known.is_none()
+            && (op == "!=" || (op == "not-in" && !is_concept_prop))
+            && !values.is_empty()
         {
+            let excluded =
+                pg_filter_property_eq(client, system_url, system_id, property, &values).await?;
+            budget.charge(excluded.len())?;
+            for (code, _) in &excluded {
+                prev.remove(code);
+            }
+            continue;
+        }
+
+        let known_matches = match known {
             Some(predicate) => Some(pg_filter_known_property(client, system_id, &predicate).await?),
             None => None,
         };
@@ -3123,26 +3770,9 @@ async fn apply_compose_filters_pg(
             "not-in" if is_concept_prop => {
                 pg_filter_code_in(client, system_id, value, false).await?
             }
-            "=" => pg_filter_property_eq(client, system_url, system_id, property, value).await?,
-            // Single-value `in` reduces to equality. Multi-value (comma-
-            // separated) `in` is a TODO: parity gap.
-            "in" if !value.contains(',') => {
-                pg_filter_property_eq(client, system_url, system_id, property, value).await?
-            }
-            // Multi-value `in`: union of the per-value equality matches.
-            "in" => {
-                let mut union: Vec<(String, Option<String>)> = Vec::new();
-                let mut seen: HashSet<String> = HashSet::new();
-                for v in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
-                    for (code, display) in
-                        pg_filter_property_eq(client, system_url, system_id, property, v).await?
-                    {
-                        if seen.insert(code.clone()) {
-                            union.push((code, display));
-                        }
-                    }
-                }
-                union
+            // Multi-value `in`: any of the values.
+            "=" | "in" => {
+                pg_filter_property_eq(client, system_url, system_id, property, &values).await?
             }
             "is-a" => pg_filter_is_a(client, system_url, system_id, value).await?,
             // `descendent-of` is `is-a` minus the root itself — strict subtree.
@@ -3156,32 +3786,17 @@ async fn apply_compose_filters_pg(
                 v
             }
             "child-of" => pg_filter_child_of(client, system_url, system_id, value).await?,
-            "regex" => pg_filter_regex(client, system_id, property, value).await?,
-            // Single-value `not-in` reduces to `!=`; both return concepts
-            // whose property is NOT this value (concepts without the
-            // property pass). Drives notSelectable-prop-out* IG fixtures.
-            "!=" => pg_filter_property_ne(client, system_url, system_id, property, value).await?,
-            "not-in" if !value.contains(',') => {
-                pg_filter_property_ne(client, system_url, system_id, property, value).await?
+            "descendent-leaf" if is_concept_prop => {
+                pg_filter_descendent_leaf(client, system_url, system_id, value).await?
             }
-            // Multi-value `not-in`: every concept whose property is none of
-            // the listed values (concepts lacking the property pass).
-            "not-in" => {
-                let mut acc: Option<Vec<(String, Option<String>)>> = None;
-                for v in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
-                    let ne =
-                        pg_filter_property_ne(client, system_url, system_id, property, v).await?;
-                    acc = Some(match acc {
-                        None => ne,
-                        Some(prev) => {
-                            let keep: HashSet<&str> = ne.iter().map(|(c, _)| c.as_str()).collect();
-                            prev.into_iter()
-                                .filter(|(c, _)| keep.contains(c.as_str()))
-                                .collect()
-                        }
-                    });
-                }
-                acc.unwrap_or_default()
+            "regex" => pg_filter_regex(client, system_id, property, value, budget).await?,
+            // A `not-in` list without a value selects nothing.
+            "not-in" if values.is_empty() => Vec::new(),
+            // Concepts whose property is none of the listed values (concepts
+            // without the property pass). Drives notSelectable-prop-out* IG
+            // fixtures.
+            "!=" | "not-in" => {
+                pg_filter_property_ne(client, system_url, system_id, property, &values).await?
             }
             // `is-not-a`: every concept of the system minus the closure of the
             // root (root included).
@@ -3202,6 +3817,11 @@ async fn apply_compose_filters_pg(
                 Vec::new()
             }
         };
+
+        // `regex` charges the rows it matches against, not only its matches.
+        if op != "regex" {
+            budget.charge(matches.len())?;
+        }
 
         let code_set: HashSet<String> = matches
             .iter()
@@ -3226,22 +3846,48 @@ async fn apply_compose_filters_pg(
         .into_iter()
         .map(|code| {
             let display = display_map.get(&code).cloned().unwrap_or(None);
-            ExpansionContains {
-                system: system_url.to_owned(),
-                version: None,
-                code,
-                display,
-                is_abstract: None,
-                inactive: None,
-                designations: vec![],
-                properties: vec![],
-                extensions: vec![],
-                contains: vec![],
-            }
+            filter_match(system_url, code, display)
         })
         .collect();
     out.sort_by(|a, b| a.code.cmp(&b.code));
     Ok(Some(out))
+}
+
+/// Reports what is wrong with a filter that will not be evaluated, as its
+/// evaluation would.
+fn check_pg_filter(system_url: &str, op: &str, value: &str) -> Result<(), HtsError> {
+    match op {
+        "is-a" | "descendent-of" => require_filter_value(system_url, "is-a", value),
+        "child-of" | "is-not-a" | "generalizes" => require_filter_value(system_url, op, value),
+        "regex" => compile_regex_filter(value).map(drop),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a hierarchy filter that names no concept.
+fn require_filter_value(system_url: &str, op: &str, value: &str) -> Result<(), HtsError> {
+    if value.is_empty() {
+        return Err(HtsError::VsInvalid(format!(
+            "The system {system_url} filter with property = concept, op = {op} has no value"
+        )));
+    }
+    Ok(())
+}
+
+/// A concept of `system_url` that a filter matched.
+fn filter_match(system_url: &str, code: String, display: Option<String>) -> ExpansionContains {
+    ExpansionContains {
+        system: system_url.to_owned(),
+        version: None,
+        code,
+        display,
+        is_abstract: None,
+        inactive: None,
+        designations: vec![],
+        properties: vec![],
+        extensions: vec![],
+        contains: vec![],
+    }
 }
 
 use crate::backends::known_properties::{self, KnownPropertyCodes, Probe, PropertyPredicate};
@@ -3342,8 +3988,8 @@ async fn pg_filter_known_property(
         .collect())
 }
 
-/// Resolve every concept in `system_id` matching the FHIR property/value
-/// equality (strict). Honours locally-renamed property aliases. Returns the
+/// Resolve every concept in `system_id` carrying one of `values` for the FHIR
+/// property (strict). Honours locally-renamed property aliases. Returns the
 /// concepts that have an EXPLICIT row in `concept_properties` matching
 /// the (property-alias, value) pair — concepts that omit the property
 /// entirely do not match (mirrors SQLite's `query_property_eq`). The IG
@@ -3357,7 +4003,7 @@ async fn pg_filter_property_eq(
     system_url: &str,
     system_id: &str,
     property: &str,
-    value: &str,
+    values: &[&str],
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     let property_aliases = literal_property_codes(client, system_url, property).await;
 
@@ -3376,9 +4022,9 @@ async fn pg_filter_property_eq(
                     SELECT cp.concept_id
                       FROM concept_properties cp
                      WHERE cp.property = ANY($2::text[])
-                       AND cp.value = $3
+                       AND cp.value = ANY($3::text[])
                 )",
-            &[&system_id, &property_aliases, &value],
+            &[&system_id, &property_aliases, &values],
         )
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
@@ -3420,8 +4066,8 @@ async fn pg_filter_code_in(
 }
 
 /// Inverse of [`pg_filter_property_eq`]: returns every concept in
-/// `system_id` MINUS those matching the (property-alias, value) equality.
-/// Drives FHIR `op=!=` and single-value `op=not-in`. Concepts without the
+/// `system_id` MINUS those carrying one of `values` for the property.
+/// Drives FHIR `op=!=` and `op=not-in`. Concepts without the
 /// property at all PASS — the IG `notSelectable-prop-out*` fixtures rely on
 /// "select every concept whose `notSelectable` is NOT `true` (or absent)".
 /// Mirrors sqlite/value_set.rs:3998-4021.
@@ -3430,7 +4076,7 @@ async fn pg_filter_property_ne(
     system_url: &str,
     system_id: &str,
     property: &str,
-    value: &str,
+    values: &[&str],
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     let property_aliases = literal_property_codes(client, system_url, property).await;
 
@@ -3443,9 +4089,9 @@ async fn pg_filter_property_ne(
                     SELECT 1 FROM concept_properties cp
                      WHERE cp.concept_id = c.id
                        AND cp.property = ANY($2::text[])
-                       AND cp.value = $3
+                       AND cp.value = ANY($3::text[])
                 )",
-            &[&system_id, &property_aliases, &value],
+            &[&system_id, &property_aliases, &values],
         )
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
@@ -3454,6 +4100,53 @@ async fn pg_filter_property_ne(
         .into_iter()
         .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
         .collect())
+}
+
+/// The codes and displays that `sql` selects from the rows of `concept_closure`
+/// for one code. If the table does not cover that code, `sql` runs again on the
+/// hierarchy instead.
+///
+/// In `sql`, `$1` is the system and `$2` the code.
+async fn query_closure(
+    client: &tokio_postgres::Client,
+    walk: Walk,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    let error = |e: tokio_postgres::Error| HtsError::StorageError(error_chain(&e));
+    // The check is part of the query, so that both see the same snapshot and a
+    // covered code costs no other round trip. It adds a row without a code.
+    let covered = covered_sql("$1", "$2");
+    let checked = format!("SELECT NULL::text, NULL::text WHERE NOT {covered} UNION ALL ({sql})");
+    let rows = client.query(&checked, params).await.map_err(error)?;
+    let concepts: Option<Vec<_>> = rows
+        .iter()
+        .map(|row| Some((row.get::<_, Option<String>>(0)?, row.get(1))))
+        .collect();
+    if let Some(concepts) = concepts {
+        return Ok(concepts);
+    }
+    let walked = walk_sql(walk, "$1", "$2") + sql;
+    let rows = client.query(&walked, params).await.map_err(error)?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+/// How many concepts are below `root_code`, itself included.
+async fn count_descendants(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+    root_code: &str,
+) -> Result<u32, HtsError> {
+    let count = query_closure(
+        client,
+        Walk::Descendants,
+        "SELECT COUNT(*)::text, NULL::text FROM concept_closure
+          WHERE system_id = $1 AND ancestor_code = $2",
+        &[&system_id, &root_code],
+    )
+    .await?;
+    let count = count.first().and_then(|(count, _)| count.parse().ok());
+    Ok(count.unwrap_or(0))
 }
 
 /// Resolve `is-a` filter: the root code itself plus every descendant.
@@ -3463,75 +4156,62 @@ async fn pg_filter_property_ne(
 /// instead of a per-request recursive CTE on `concept_hierarchy`. Mirrors the
 /// SQLite is-a path.
 ///
-/// Assumes the closure has been built for `system_id` —
-/// `PostgresTerminologyBackend::new` runs `migrate_concept_closure_pg` before
-/// serving the first request, and the CLI bulk import runs the same migration
-/// at end-of-import. If a system somehow lacks closure rows (bypassed
-/// migration?), an empty result falls through here — same UX as an unknown
-/// root code.
+/// While an import has yet to build the closure, see [`query_closure`]. An
+/// unknown root code gives an empty result. A system whose closure was refused
+/// for its size answers with an error, see [`ensure_closure_usable`].
 async fn pg_filter_is_a(
     client: &tokio_postgres::Client,
     system_url: &str,
     system_id: &str,
     root_code: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
-    if root_code.is_empty() {
-        return Err(HtsError::VsInvalid(format!(
-            "The system {system_url} filter with property = concept, op = is-a has no value"
-        )));
-    }
+    require_filter_value(system_url, "is-a", root_code)?;
+    ensure_closure_usable(client, system_id).await?;
 
-    let rows = client
-        .query(
-            "SELECT c.code, c.display
+    query_closure(
+        client,
+        Walk::Descendants,
+        "SELECT c.code, c.display
                FROM concept_closure cc
                JOIN concepts c ON c.system_id = $1 AND c.code = cc.descendant_code
-              WHERE cc.system_id = $1 AND cc.ancestor_code = $2",
-            &[&system_id, &root_code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-        .collect())
+              WHERE cc.system_id = $1 AND cc.ancestor_code = $2
+              ORDER BY cc.descendant_code",
+        &[&system_id, &root_code],
+    )
+    .await
 }
 
-/// `is-not-a`: every concept in `system_id` except `root_code` and its
-/// descendants.
+/// `is-not-a`: every concept outside the closure of `root_code`. A code the
+/// code system does not have is no root of anything, and what is not below
+/// it is not defined: the filter selects nothing, as `is-a` does.
 async fn pg_filter_is_not_a(
     client: &tokio_postgres::Client,
     system_url: &str,
     system_id: &str,
     root_code: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
-    if root_code.is_empty() {
-        return Err(HtsError::VsInvalid(format!(
-            "The system {system_url} filter with property = concept, op = is-not-a has no value"
-        )));
-    }
+    require_filter_value(system_url, "is-not-a", root_code)?;
+    ensure_closure_usable(client, system_id).await?;
 
-    let rows = client
-        .query(
-            "SELECT c.code, c.display
+    query_closure(
+        client,
+        Walk::Descendants,
+        "SELECT c.code, c.display
                FROM concepts c
               WHERE c.system_id = $1
+                AND EXISTS (
+                    SELECT 1 FROM concepts root
+                     WHERE root.system_id = $1 AND root.code = $2
+                )
                 AND NOT EXISTS (
                     SELECT 1 FROM concept_closure cc
                      WHERE cc.system_id = $1
                        AND cc.ancestor_code = $2
                        AND cc.descendant_code = c.code
                 )",
-            &[&system_id, &root_code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-        .collect())
+        &[&system_id, &root_code],
+    )
+    .await
 }
 
 /// `generalizes`: `code` itself plus every ancestor (closure rows where
@@ -3542,19 +4222,52 @@ async fn pg_filter_generalizes(
     system_id: &str,
     code: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
-    if code.is_empty() {
+    require_filter_value(system_url, "generalizes", code)?;
+    ensure_closure_usable(client, system_id).await?;
+
+    query_closure(
+        client,
+        Walk::Ancestors,
+        "SELECT c.code, c.display
+               FROM concept_closure cc
+               JOIN concepts c ON c.system_id = $1 AND c.code = cc.ancestor_code
+              WHERE cc.system_id = $1 AND cc.descendant_code = $2",
+        &[&system_id, &code],
+    )
+    .await
+}
+
+/// `descendent-leaf`: the concepts below `root_code` (never `root_code`
+/// itself) that have no children. Mirrors SQLite's `query_leaf_descendants`.
+async fn pg_filter_descendent_leaf(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    system_id: &str,
+    root_code: &str,
+) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    if root_code.is_empty() {
         return Err(HtsError::VsInvalid(format!(
-            "The system {system_url} filter with property = concept, op = generalizes has no value"
+            "The system {system_url} filter with property = concept, op = descendent-leaf \
+             has no value"
         )));
     }
+    ensure_closure_usable(client, system_id).await?;
 
     let rows = client
         .query(
             "SELECT c.code, c.display
                FROM concept_closure cc
-               JOIN concepts c ON c.system_id = $1 AND c.code = cc.ancestor_code
-              WHERE cc.system_id = $1 AND cc.descendant_code = $2",
-            &[&system_id, &code],
+               JOIN concepts c ON c.system_id = $1 AND c.code = cc.descendant_code
+              WHERE cc.system_id = $1
+                AND cc.ancestor_code = $2
+                AND cc.descendant_code <> $2
+                AND NOT EXISTS (
+                    SELECT 1 FROM concept_hierarchy h
+                     WHERE h.system_id = $1
+                       AND h.parent_code = cc.descendant_code
+                       AND h.child_code <> cc.descendant_code
+                )",
+            &[&system_id, &root_code],
         )
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
@@ -3574,11 +4287,7 @@ async fn pg_filter_child_of(
     system_id: &str,
     parent_code: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
-    if parent_code.is_empty() {
-        return Err(HtsError::VsInvalid(format!(
-            "The system {system_url} filter with property = concept, op = child-of has no value"
-        )));
-    }
+    require_filter_value(system_url, "child-of", parent_code)?;
 
     let rows = client
         .query(
@@ -3695,6 +4404,59 @@ fn match_regex_rows<'a>(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod cache_key_tests {
+    use super::*;
+
+    fn pinned(pins: &[(&str, &str)]) -> ExpandRequest {
+        ExpandRequest {
+            force_system_versions: pins
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The keys name their request in full. Joining the parts with separators
+    /// a caller may also send made distinct requests share an entry.
+    #[test]
+    fn expansion_keys_keep_their_parts_apart() {
+        let url_key = |req: &ExpandRequest| build_url_cache_key("http://x/vs", req);
+        assert_ne!(
+            url_key(&pinned(&[("a", "1,b=2")])),
+            url_key(&pinned(&[("a", "1"), ("b", "2")]))
+        );
+        assert_ne!(
+            build_inline_cache_key("{}|a=1", &[], &pinned(&[])),
+            build_inline_cache_key("{}", &[], &pinned(&[("a", "1")]))
+        );
+        assert_ne!(
+            build_root_prefix_key("http://x|1", None),
+            build_root_prefix_key("http://x", Some("1"))
+        );
+        assert_ne!(url_key(&pinned(&[])), {
+            let dated = ExpandRequest {
+                date: Some("2020".into()),
+                ..pinned(&[])
+            };
+            url_key(&dated)
+        });
+        // The order in which the pins iterate does not matter.
+        assert_eq!(
+            url_key(&pinned(&[("a", "1"), ("b", "2"), ("c", "3")])),
+            url_key(&pinned(&[("c", "3"), ("b", "2"), ("a", "1")]))
+        );
+    }
+
+    #[test]
+    fn expansion_keys_are_full_sha256_digests() {
+        let key = build_url_cache_key("http://x/vs", &pinned(&[]));
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 }
 
 #[cfg(test)]
@@ -3830,15 +4592,15 @@ mod regex_filter_tests {
         assert!(code.matches(&regex, "aa", Some(long), Some(long)).unwrap());
         assert!(matches!(
             code.matches(&regex, long, None, None),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
         assert!(matches!(
             RegexFilterTarget::Display.matches(&regex, "aa", Some(long), None),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
         assert!(matches!(
             RegexFilterTarget::Property.matches(&regex, "aa", None, Some(long)),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
 
         let rows: Vec<(String, Option<String>, Option<String>)> = vec![
@@ -3847,7 +4609,7 @@ mod regex_filter_tests {
         ];
         assert!(matches!(
             matched(&rows, &regex, code),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
     }
 
@@ -4007,6 +4769,7 @@ async fn pg_filter_regex(
     system_id: &str,
     property: &str,
     value: &str,
+    budget: &RowBudget,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     use futures::TryStreamExt;
 
@@ -4059,6 +4822,7 @@ async fn pg_filter_regex(
         let exhausted = row.is_none();
         batch.extend(row);
         if batch.len() >= REGEX_ROW_BATCH || (exhausted && !batch.is_empty()) {
+            budget.charge(batch.len())?;
             let batch_rows = std::mem::take(&mut batch);
             let batch_regex = regex.clone();
             let matched = crate::backends::request_scope::request_blocking(move || {
@@ -4085,6 +4849,9 @@ async fn pg_filter_regex(
         if exhausted {
             break;
         }
+    }
+    if out.is_empty() {
+        budget.charge(0)?;
     }
     Ok(out)
 }
@@ -4137,7 +4904,7 @@ async fn resolve_compose_system_id(
         // surface UNKNOWN_CODESYSTEM_VERSION rather than alias to "1.x.x".
         // Mirrors sqlite/value_set.rs:resolve_ver_against_candidates rules.
         Some(v) if v.contains(".x") || v == "x" || v.contains('.') => {
-            compose_select_version(&candidates, v)
+            select_version_match(&candidates, v)
         }
         Some(v) => candidates
             .into_iter()
@@ -4145,32 +4912,6 @@ async fn resolve_compose_system_id(
         None => candidates.into_iter().next(),
     };
     Ok(chosen.map(|(id, _)| id))
-}
-
-fn compose_select_version(
-    candidates: &[(String, Option<String>)],
-    pattern: &str,
-) -> Option<(String, Option<String>)> {
-    let segments: Vec<&str> = pattern.split('.').collect();
-    candidates
-        .iter()
-        .filter(|(_, v)| match v {
-            Some(actual) => compose_version_matches(actual, &segments),
-            None => false,
-        })
-        .max_by(|a, b| a.1.cmp(&b.1))
-        .cloned()
-}
-
-fn compose_version_matches(actual: &str, pattern_segments: &[&str]) -> bool {
-    let actual_segments: Vec<&str> = actual.split('.').collect();
-    if pattern_segments.len() > actual_segments.len() {
-        return false;
-    }
-    pattern_segments
-        .iter()
-        .zip(actual_segments.iter())
-        .all(|(p, a)| *p == "x" || *p == *a)
 }
 
 /// Find the canonical URL of a CodeSystem whose `valueSet` property equals `vs_url`.
@@ -4265,7 +5006,8 @@ async fn build_hierarchical_expansion(
     crate::backends::hierarchy::nest_expansion(flat, &parent_to_children, max_nodes)
 }
 
-/// Write computed expansion entries into the `value_set_expansions` cache.
+/// Write computed expansion entries into the `value_set_expansions` cache,
+/// with the order they were computed in.
 ///
 /// Uses a transaction so the DELETE+INSERTs are atomic: without it, another
 /// connection running `write_value_set` (which also DELETEs expansion rows
@@ -4309,10 +5051,12 @@ async fn populate_cache(
         }
 
         tx.execute(
-            "INSERT INTO value_set_expansions (value_set_id, system_url, code, display, version)
-             SELECT $1, sys, code, display, version
+            "INSERT INTO value_set_expansions
+                 (value_set_id, system_url, code, display, version, ord)
+             SELECT $1, sys, code, display, version, ord::integer
              FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
-                  AS t(sys, code, display, version)
+                  WITH ORDINALITY AS t(sys, code, display, version, ord)
+             ORDER BY ord
              ON CONFLICT DO NOTHING",
             &[&vs_id, &systems, &codes_arr, &displays, &versions],
         )
@@ -4471,6 +5215,78 @@ async fn resolve_system_id_pg(
 ///   `root` to check whether `code` is a descendant-or-self.
 async fn validate_fhir_vs(
     client: &tokio_postgres::Client,
+    case_flags: &super::code_case::CaseFlags,
+    cs_url: &str,
+    pattern: &FhirVsPattern,
+    code: &str,
+    system: Option<&str>,
+) -> Result<Option<ExpansionContains>, HtsError> {
+    let found = validate_fhir_vs_as_written(client, cs_url, pattern, code, system).await?;
+    if found.is_some() || system.is_some_and(|sys| sys != cs_url) {
+        return Ok(found);
+    }
+    // Not a member as written. In a code system that is not case sensitive
+    // the code, and the root of `isa/<root>`, may be stored in another case
+    // (#4130).
+    let Some(system_id) = resolve_system_id_pg(client, cs_url).await? else {
+        return Ok(None);
+    };
+    let any_case =
+        super::code_case::is_case_insensitive(client, Some(case_flags), &system_id).await;
+    let stored_code = super::code_case::spelling_of(client, &system_id, code, any_case)
+        .await?
+        .filter(|stored| stored != code);
+    let stored_pattern =
+        implicit_vs_in_stored_spelling(client, case_flags, &system_id, cs_url, pattern)
+            .await?
+            .map(|(_, pattern)| pattern);
+    if stored_code.is_none() && stored_pattern.is_none() {
+        return Ok(None);
+    }
+    validate_fhir_vs_as_written(
+        client,
+        cs_url,
+        stored_pattern.as_ref().unwrap_or(pattern),
+        stored_code.as_deref().unwrap_or(code),
+        system,
+    )
+    .await
+}
+
+/// `<cs>?fhir_vs=isa/<code>` with the code as the code system stores it,
+/// when that is another spelling than the pattern's: the URL and the
+/// pattern. `None` for every other pattern, and without a statement for a
+/// code system known to be case sensitive.
+async fn implicit_vs_in_stored_spelling(
+    client: &tokio_postgres::Client,
+    case_flags: &super::code_case::CaseFlags,
+    system_id: &str,
+    cs_url: &str,
+    pattern: &FhirVsPattern,
+) -> Result<Option<(String, FhirVsPattern)>, HtsError> {
+    let FhirVsPattern::IsA(root) = pattern else {
+        return Ok(None);
+    };
+    if !crate::backends::code_case::can_differ_by_case(root) {
+        return Ok(None);
+    }
+    let any_case = super::code_case::is_case_insensitive(client, Some(case_flags), system_id).await;
+    Ok(
+        super::code_case::spelling_of(client, system_id, root, any_case)
+            .await?
+            .filter(|stored| stored != root)
+            .map(|stored| {
+                (
+                    format!("{cs_url}?fhir_vs=isa/{stored}"),
+                    FhirVsPattern::IsA(stored),
+                )
+            }),
+    )
+}
+
+/// [`validate_fhir_vs`] for the code and the pattern as written.
+async fn validate_fhir_vs_as_written(
+    client: &tokio_postgres::Client,
     cs_url: &str,
     pattern: &FhirVsPattern,
     code: &str,
@@ -4516,40 +5332,27 @@ async fn validate_fhir_vs(
             }))
         }
         FhirVsPattern::IsA(root_code) => {
-            // Closure-table fast path: a single PK lookup decides membership.
-            // Same assumption as `pg_filter_is_a` — closure is built by the
-            // time we serve requests.
-            let is_member: bool = client
-                .query_one(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM concept_closure
-                          WHERE system_id = $1
-                            AND ancestor_code = $2
-                            AND descendant_code = $3
-                     )",
-                    &[&system_id, &root_code, &code],
-                )
-                .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?
-                .get(0);
-
-            if !is_member {
+            ensure_closure_usable(client, &system_id).await?;
+            // A single primary key lookup decides membership.
+            let member = query_closure(
+                client,
+                Walk::Descendants,
+                "SELECT c.code, c.display
+                   FROM concept_closure cc
+                   JOIN concepts c ON c.system_id = $1 AND c.code = cc.descendant_code
+                  WHERE cc.system_id = $1 AND cc.ancestor_code = $2
+                    AND cc.descendant_code = $3",
+                &[&system_id, root_code, &code],
+            )
+            .await?;
+            let Some((code, display)) = member.into_iter().next() else {
                 return Ok(None);
-            }
-
-            let display: Option<String> = client
-                .query_opt(
-                    "SELECT display FROM concepts WHERE system_id = $1 AND code = $2",
-                    &[&system_id, &code],
-                )
-                .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?
-                .and_then(|r| r.get::<_, Option<String>>(0));
+            };
 
             Ok(Some(ExpansionContains {
                 system: cs_url.to_owned(),
                 version: None,
-                code: code.to_owned(),
+                code,
                 display,
                 is_abstract: None,
                 inactive: None,
@@ -4590,6 +5393,28 @@ async fn pg_lookup_cs_display(
     version: Option<&str>,
     code: &str,
 ) -> Option<String> {
+    if let Some(found) = pg_lookup_cs_display_as_written(client, system_url, version, code).await {
+        return found;
+    }
+    // Not there as written: under its stored spelling, when the code system
+    // is not case sensitive.
+    let stored = match version {
+        Some(v) => super::code_case::stored_spelling_at_version(client, system_url, v, code).await,
+        None => super::code_case::stored_spelling_in_url(client, system_url, code).await,
+    }?;
+    pg_lookup_cs_display_as_written(client, system_url, version, &stored)
+        .await
+        .flatten()
+}
+
+/// The display of `code` as written: `None` when the code is not there,
+/// `Some(None)` when it is and has no display.
+async fn pg_lookup_cs_display_as_written(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    version: Option<&str>,
+    code: &str,
+) -> Option<Option<String>> {
     let row = match version {
         Some(v) => client
             .query_opt(
@@ -4616,7 +5441,7 @@ async fn pg_lookup_cs_display(
             .ok()
             .flatten(),
     }?;
-    row.get::<_, Option<String>>(0)
+    Some(row.get::<_, Option<String>>(0))
 }
 
 pub(super) async fn cs_version_for_msg(
@@ -4654,28 +5479,31 @@ pub(super) async fn cs_content_for_url(
         .and_then(|r| r.get::<_, Option<String>>(0))
 }
 
-/// Returns `true` when the CodeSystem at `system_url` has `caseSensitive: false`
-/// explicitly set. The FHIR default (absent) is treated as case-sensitive.
+/// Whether codes that differ only by case are one code in the code system
+/// `system_url`, as the server resolves that URL: its `caseSensitive` is
+/// `false` or absent (see [`crate::backends::code_case`]). `false` for a URL
+/// that is not stored.
 pub(super) async fn cs_is_case_insensitive(
     client: &tokio_postgres::Client,
     system_url: &str,
 ) -> bool {
     let sql = format!(
-        "SELECT (resource_json->>'caseSensitive') FROM code_systems \
-         WHERE url = $1 ORDER BY {} LIMIT 1",
+        "SELECT id FROM code_systems WHERE url = $1 ORDER BY {} LIMIT 1",
         crate::backends::cs_precedence_order_by("code_systems")
     );
-    let row = match client.query_opt(&sql, &[&system_url]).await {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-    matches!(
-        row.and_then(|r| r.get::<_, Option<String>>(0)),
-        Some(s) if s.eq_ignore_ascii_case("false")
-    )
+    match client.query_opt(&sql, &[&system_url]).await {
+        Ok(Some(row)) => {
+            let id: String = row.get(0);
+            super::code_case::is_case_insensitive(client, None, &id).await
+        }
+        _ => false,
+    }
 }
 
 /// `true` when the code exists in the named CodeSystem (any version).
+///
+/// A code system that is not case sensitive has the code in whatever case it
+/// is written; that is only looked at when the code is not there as written.
 async fn is_code_in_cs(client: &tokio_postgres::Client, system_url: &str, code: &str) -> bool {
     client
         .query_one(
@@ -4689,6 +5517,26 @@ async fn is_code_in_cs(client: &tokio_postgres::Client, system_url: &str, code: 
         .await
         .map(|r| r.get::<_, bool>(0))
         .unwrap_or(false)
+        || super::code_case::stored_spelling_in_url(client, system_url, code)
+            .await
+            .is_some()
+}
+
+/// [`is_concept_inactive`] for a code as a request writes it: in a code
+/// system that is not case sensitive, the concept is looked for under its
+/// stored spelling when it is not there as written.
+async fn is_concept_inactive_any_case(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    code: &str,
+) -> bool {
+    if is_concept_inactive(client, system_url, code).await {
+        return true;
+    }
+    match super::code_case::stored_spelling_in_url(client, system_url, code).await {
+        Some(stored) if stored != code => is_concept_inactive(client, system_url, &stored).await,
+        _ => false,
+    }
 }
 
 /// Like [`is_code_in_cs`] but scoped to a specific stored CS version.
@@ -4710,6 +5558,9 @@ async fn is_code_in_cs_at_version(
         .await
         .map(|r| r.get::<_, bool>(0))
         .unwrap_or(false)
+        || super::code_case::stored_spelling_at_version(client, system_url, version, code)
+            .await
+            .is_some()
 }
 
 /// Returns true when the (system_url, version) pair is stored as a CS row.
@@ -4854,141 +5705,25 @@ async fn cs_all_stored_versions(client: &tokio_postgres::Client, system_url: &st
         .collect()
 }
 
-/// Format a list of versions as "X", "X or Y", or "X, Y or Z".
-fn format_valid_versions_msg(versions: &[String]) -> String {
-    match versions {
-        [] => String::new(),
-        [only] => only.clone(),
-        [first, second] => format!("{first} or {second}"),
-        _ => {
-            let (last, rest) = versions.split_last().unwrap();
-            format!("{} or {}", rest.join(", "), last)
-        }
-    }
-}
-
-/// Return `Some(pin)` where `pin` is the version string (or `None` for a
-/// versionless include) when `system_url` appears in `compose.include[]`.
-/// Returns `None` when the system is not found in any include.
-fn vs_pinned_include_version(compose_json: &str, system_url: &str) -> Option<Option<String>> {
-    let compose: serde_json::Value = serde_json::from_str(compose_json).ok()?;
-    let includes = compose.get("include")?.as_array()?;
-    for inc in includes {
-        if inc.get("system").and_then(|v| v.as_str()) == Some(system_url) {
-            let ver = inc
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            return Some(ver);
-        }
-    }
-    None
-}
-
-/// Returns *all* `compose.include[].version` entries that target `system_url`.
-/// Used to detect the "overload" pattern where one VS includes multiple
-/// versions of the same CodeSystem — in that case a request whose version
-/// matches *any* included pin is acceptable, not just the first one.
-///
-/// Returns `Some(vec)` with one entry per matching include (`Some(version)` for
-/// pinned includes, `None` for versionless includes). Returns `None` when no
-/// include targets the given system at all.
-fn vs_all_pinned_include_versions(
-    compose_json: &str,
+/// The `(id, version)` rows of a code system in precedence order: the first one
+/// is the row the server resolves an unversioned reference to.
+async fn cs_versions_by_precedence(
+    client: &tokio_postgres::Client,
     system_url: &str,
-) -> Option<Vec<Option<String>>> {
-    let compose: serde_json::Value = serde_json::from_str(compose_json).ok()?;
-    let includes = compose.get("include")?.as_array()?;
-    let mut hits: Vec<Option<String>> = Vec::new();
-    for inc in includes {
-        if inc.get("system").and_then(|v| v.as_str()) == Some(system_url) {
-            let ver = inc
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            hits.push(ver);
-        }
-    }
-    if hits.is_empty() { None } else { Some(hits) }
+) -> Option<Vec<(String, Option<String>)>> {
+    let sql = format!(
+        "SELECT id, version FROM code_systems WHERE url = $1 ORDER BY {}",
+        crate::backends::cs_precedence_order_by("code_systems")
+    );
+    let rows = client.query(&sql, &[&system_url]).await.ok()?;
+    Some(
+        rows.into_iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
+            .collect(),
+    )
 }
 
-/// Resolve a version string against a set of `(id, version)` candidate pairs.
-/// Returns the matched full version string, or `None` when no candidate matches.
-///
-/// Rules:
-/// - Explicit `.x` wildcards or bare "x" → pattern matching.
-/// - Dot-containing versions ("1.0", "1.0.0") → prefix/pattern matching so
-///   "1.0" resolves to the best "1.0.x" stored version.
-/// - Single-integer versions ("1", "2") with no dot → EXACT match only.
-///   These are not resolved via prefix expansion because the IG test fixtures
-///   treat bare "1" as a distinct unrecognised version (producing
-///   UNKNOWN_CODESYSTEM_VERSION), not as an alias for "1.x.x".
-fn resolve_ver_against_candidates(
-    candidates: &[(String, Option<String>)],
-    ver: &str,
-) -> Option<String> {
-    // SNOMED CT edition URIs, edition-only URIs and bare release dates.
-    if let Some(chosen) = crate::snomed_edition::select(candidates, |(_, v)| v.as_deref(), ver) {
-        return chosen.and_then(|(_, v)| v.clone());
-    }
-    if ver.contains(".x") || ver == "x" || ver.contains('.') {
-        // Pattern/prefix matching: "1.0" → highest "1.0.x", "1.x" → highest "1.y.z".
-        // Reuses the same matcher the compose-resolution helper above uses.
-        compose_select_version(candidates, ver).and_then(|(_, v)| v)
-    } else {
-        // Single-segment or non-semver: EXACT match only
-        candidates
-            .iter()
-            .find(|(_, v)| v.as_deref() == Some(ver))
-            .and_then(|(_, v)| v.clone())
-    }
-}
-
-/// Returns true if `version` satisfies the wildcard `pattern`.
-/// "1.x" matches "1.0.0", "1.2.0", etc. "1.0.x" matches "1.0.0", "1.0.1".
-/// "1.x.x" matches "1.0.0", "1.2.3", etc. (segment-wise: each "x" is any segment).
-fn version_satisfies_wildcard(version: &str, pattern: &str) -> bool {
-    if pattern == "x" {
-        return true;
-    }
-    // Segment-wise comparison: each pattern segment of "x" matches any version segment.
-    // A trailing "x" segment also matches "any number of remaining segments" (greedy).
-    let pat_segs: Vec<&str> = pattern.split('.').collect();
-    let ver_segs: Vec<&str> = version.split('.').collect();
-
-    // If the pattern ends in "x", it can absorb extra version segments.
-    // Otherwise segment counts must match exactly.
-    let ends_with_x = pat_segs.last().is_some_and(|s| *s == "x");
-    if !ends_with_x && pat_segs.len() != ver_segs.len() {
-        return false;
-    }
-    if ends_with_x && ver_segs.len() < pat_segs.len() - 1 {
-        return false;
-    }
-
-    for (i, ps) in pat_segs.iter().enumerate() {
-        if *ps == "x" {
-            // matches any version segment (or "absorbs" trailing if last)
-            continue;
-        }
-        match ver_segs.get(i) {
-            Some(vs) if vs == ps => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// Check whether `req_ver` (caller-supplied CS version) conflicts with what is
-/// stored in the DB or pinned in the VS compose.
-///
-/// Returns `Some((issues, caused_by, echo_version))` when a mismatch is detected:
-/// - issues: validation issues to report
-/// - caused_by: `Some(url|ver)` canonical for the `x-caused-by-unknown-system`
-///   parameter (only when the requested version is missing from the DB).
-/// - echo_version: the CS version to echo in the response `version` parameter.
-///
-/// Returns `None` when there is no mismatch (caller should proceed normally).
+/// [`cs_version_mismatch`] for the stored versions of `system_url`.
 pub(super) async fn detect_cs_version_mismatch(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -4997,643 +5732,56 @@ pub(super) async fn detect_cs_version_mismatch(
     vs_version: Option<&str>,
     version_loc: &str,
     system_loc: &str,
-) -> Option<(
-    Vec<crate::types::ValidationIssue>,
-    Option<String>,
-    Option<String>,
-)> {
-    // Candidate (id, version) list in precedence order, so the first entry is the
-    // row the server would RESOLVE — not merely the highest version string. The
-    // reported version must name the row validation actually ran against.
-    let sql = format!(
-        "SELECT id, version FROM code_systems WHERE url = $1 ORDER BY {}",
-        crate::backends::cs_precedence_order_by("code_systems")
-    );
-    let rows = client.query(&sql, &[&system_url]).await.ok()?;
-    let candidates: Vec<(String, Option<String>)> = rows
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-        .collect();
-
-    if candidates.is_empty() {
-        return None; // CS not in DB — handled by the not-found path elsewhere
-    }
-
-    // Resolve req_ver (handles short-forms like "1.0" → "1.0.0")
-    let resolved_req = resolve_ver_against_candidates(&candidates, req_ver);
-
-    // Parse compose to find include pin for this system. A VS may pin the
-    // same system to multiple versions (the "overload" pattern). When the
-    // requested version matches *any* of those pins, there is no mismatch.
-    let all_include_pins: Option<Vec<Option<String>>> =
-        compose_json.and_then(|cj| vs_all_pinned_include_versions(cj, system_url));
-    let include_pin: Option<Option<String>> =
-        compose_json.and_then(|cj| vs_pinned_include_version(cj, system_url));
-
-    // Highest stored version (for use in warning text when req_ver is missing)
-    let actual_ver: Option<String> = candidates.iter().find_map(|(_, v)| v.clone());
-
-    if resolved_req.is_none() {
-        // req_ver does not match any stored CS version → UNKNOWN_CODESYSTEM_VERSION
-        let all_versions = cs_all_stored_versions(client, system_url).await;
-        let valid_str = format_valid_versions_msg(&all_versions);
-        let error_text = format!(
-            "A definition for CodeSystem '{system_url}' version '{req_ver}' could not be found, \
-             so the code cannot be validated. Valid versions: {valid_str}"
-        );
-
-        // Optionally supplement with a VALUESET_VALUE_MISMATCH when a VS include
-        // provides context about which version was expected.
-        // - VS pins a specific (known) version that differs → VALUESET_VALUE_MISMATCH (error)
-        // - VS is versionless (effective = latest) and latest differs → VALUESET_VALUE_MISMATCH_DEFAULT (warning)
-        // - No VS context → no supplement
-        let extra: Option<(String, &str, &str)> = match include_pin.as_ref() {
-            Some(Some(inc_ver)) => Some((
-                format!(
-                    "The code system '{system_url}' version '{inc_ver}' in the ValueSet include \
-                     is different to the one in the value ('{req_ver}')"
-                ),
-                "VALUESET_VALUE_MISMATCH",
-                "error",
-            )),
-            Some(None) => {
-                let latest = actual_ver.as_deref().unwrap_or(req_ver);
-                Some((
-                    format!(
-                        "The code system '{system_url}' version '{latest}' for the versionless \
-                         include in the ValueSet include is different to the one in the value ('{req_ver}')"
-                    ),
-                    "VALUESET_VALUE_MISMATCH_DEFAULT",
-                    "warning",
-                ))
-            }
-            // No VS context — just UNKNOWN_CODESYSTEM_VERSION, no mismatch supplement.
-            None => None,
-        };
-
-        // Echo version: use the VS-pinned resolved version when available,
-        // otherwise use the highest stored version.
-        let echo_version: Option<String> = match include_pin.as_ref() {
-            Some(Some(inc_ver)) => {
-                resolve_ver_against_candidates(&candidates, inc_ver).or_else(|| actual_ver.clone())
-            }
-            _ => actual_ver.clone(),
-        };
-
-        let unknown_issue = crate::types::ValidationIssue {
-            severity: "error".into(),
-            fhir_code: "not-found".into(),
-            tx_code: "not-found".into(),
-            text: error_text,
-            expression: Some(system_loc.into()),
-            location: Some(system_loc.into()),
-            message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
-        };
-        // Order: VALUESET_VALUE_MISMATCH (error) before UNKNOWN when present as error;
-        //        UNKNOWN before VALUESET_VALUE_MISMATCH_DEFAULT (warning).
-        let issues = match extra {
-            Some((mismatch_text, mismatch_id, "error")) => {
-                vec![
-                    crate::types::ValidationIssue {
-                        severity: "error".into(),
-                        fhir_code: "invalid".into(),
-                        tx_code: "vs-invalid".into(),
-                        text: mismatch_text,
-                        expression: Some(version_loc.into()),
-                        location: Some(version_loc.into()),
-                        message_id: Some(mismatch_id.into()),
-                    },
-                    unknown_issue,
-                ]
-            }
-            Some((warn_text, warn_id, warn_sev)) => {
-                vec![
-                    unknown_issue,
-                    crate::types::ValidationIssue {
-                        severity: warn_sev.into(),
-                        fhir_code: "invalid".into(),
-                        tx_code: "vs-invalid".into(),
-                        text: warn_text,
-                        expression: Some(version_loc.into()),
-                        location: Some(version_loc.into()),
-                        message_id: Some(warn_id.into()),
-                    },
-                ]
-            }
-            None => vec![unknown_issue],
-        };
-        let caused_by = Some(format!("{system_url}|{req_ver}"));
-        return Some((issues, caused_by, echo_version));
-    }
-
-    let req_full = resolved_req.as_deref().unwrap_or(req_ver);
-
-    // "Overload" pattern: when the VS pins the same system to multiple
-    // versions, accept the request if it matches *any* of those pins. Without
-    // this short-circuit, the legacy single-pin code below picks the first
-    // include and emits a spurious VALUESET_VALUE_MISMATCH for callers whose
-    // version matches a later include.
-    if let Some(pins) = all_include_pins.as_ref() {
-        if pins.len() > 1 {
-            let any_match = pins.iter().any(|p| match p {
-                Some(v) if v.contains(".x") || v == "x" => version_satisfies_wildcard(req_full, v),
-                Some(v) => resolve_ver_against_candidates(&candidates, v)
-                    .map(|rv| rv == req_full)
-                    .unwrap_or_else(|| v == req_full),
-                // Versionless include: the effective version is the latest
-                // stored, which we'll have already accepted as `req_full`
-                // when it matches; otherwise flag below.
-                None => actual_ver.as_deref() == Some(req_full),
-            });
-            if any_match {
-                return None;
-            }
-        }
-    }
-
-    // req_ver exists in the CS. Check if the VS include pins a conflicting version.
-    match include_pin {
-        Some(Some(ref inc_ver)) => {
-            // When inc_ver is a wildcard pattern (e.g. "1.x"), check whether
-            // req_full satisfies it. If so, no mismatch — "1.0.0" matches "1.x".
-            if inc_ver.contains(".x") || inc_ver.as_str() == "x" {
-                if version_satisfies_wildcard(req_full, inc_ver.as_str()) {
-                    return None;
-                }
-            }
-
-            let resolved_inc = resolve_ver_against_candidates(&candidates, inc_ver);
-            let inc_full = resolved_inc.as_deref().unwrap_or(inc_ver.as_str());
-            if inc_full != req_full {
-                let mismatch_text = format!(
-                    "The code system '{system_url}' version '{inc_full}' in the ValueSet include \
-                     is different to the one in the value ('{req_full}')"
-                );
-                // When the VS pin itself doesn't exist in the DB, add UNKNOWN for
-                // the pin version (e.g. VS include has version "1" but only "1.0.0"
-                // and "1.2.0" are stored).
-                if resolved_inc.is_none() {
-                    let all_versions = cs_all_stored_versions(client, system_url).await;
-                    let valid_str = format_valid_versions_msg(&all_versions);
-                    let unknown_text = format!(
-                        "A definition for CodeSystem '{system_url}' version '{inc_ver}' could not \
-                         be found, so the code cannot be validated. Valid versions: {valid_str}"
-                    );
-                    let issues = vec![
-                        crate::types::ValidationIssue {
-                            severity: "error".into(),
-                            fhir_code: "invalid".into(),
-                            tx_code: "vs-invalid".into(),
-                            text: mismatch_text,
-                            expression: Some(version_loc.into()),
-                            location: Some(version_loc.into()),
-                            message_id: Some("VALUESET_VALUE_MISMATCH".into()),
-                        },
-                        crate::types::ValidationIssue {
-                            severity: "error".into(),
-                            fhir_code: "not-found".into(),
-                            tx_code: "not-found".into(),
-                            text: unknown_text,
-                            expression: Some(system_loc.into()),
-                            location: Some(system_loc.into()),
-                            message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
-                        },
-                    ];
-                    let caused_by = Some(format!("{system_url}|{inc_ver}"));
-                    // Echo req_full (the code's existing version) when pin doesn't exist.
-                    return Some((issues, caused_by, Some(req_full.to_string())));
-                }
-                // Both versions exist but differ → VALUESET_VALUE_MISMATCH only.
-                let issues = vec![crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "invalid".into(),
-                    tx_code: "vs-invalid".into(),
-                    text: mismatch_text,
-                    expression: Some(version_loc.into()),
-                    location: Some(version_loc.into()),
-                    message_id: Some("VALUESET_VALUE_MISMATCH".into()),
-                }];
-                // Echo inc_full (the VS-pinned version), not the requested version.
-                return Some((issues, None, Some(inc_full.to_string())));
-            }
-        }
-        Some(None) => {
-            // Versionless VS include: the effective CS version is the latest stored.
-            // When the caller requested a different (but existing) version, emit
-            // VALUESET_VALUE_MISMATCH (error) — same form as a pinned-version conflict.
-            //
-            // Exception: when the VS itself carries a wildcard version (e.g. "1.x")
-            // and req_full satisfies it (e.g. "1.0.0" satisfies "1.x"), no mismatch.
-            if let Some(vs_ver) = vs_version {
-                if (vs_ver.contains(".x") || vs_ver == "x")
-                    && version_satisfies_wildcard(req_full, vs_ver)
-                {
-                    return None;
-                }
-            }
-            let latest = actual_ver.as_deref().unwrap_or(req_ver);
-            if latest != req_full {
-                let mismatch_text = format!(
-                    "The code system '{system_url}' version '{latest}' in the ValueSet include \
-                     is different to the one in the value ('{req_full}')"
-                );
-                let issues = vec![crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "invalid".into(),
-                    tx_code: "vs-invalid".into(),
-                    text: mismatch_text,
-                    expression: Some(version_loc.into()),
-                    location: Some(version_loc.into()),
-                    message_id: Some("VALUESET_VALUE_MISMATCH".into()),
-                }];
-                // Echo the stored version (latest), not the requested version.
-                return Some((issues, None, actual_ver.clone()));
-            }
-        }
-        None => {} // No VS context — req_ver was found, no mismatch to report.
-    }
-
-    None // No mismatch detected
+) -> Option<VersionConflict> {
+    let candidates = cs_versions_by_precedence(client, system_url).await?;
+    cs_version_mismatch(
+        &candidates,
+        system_url,
+        req_ver,
+        compose_json,
+        vs_version,
+        version_loc,
+        system_loc,
+    )
 }
 
-/// When the caller provides **no** version, check whether the VS include pins
-/// a version that doesn't exist in the DB.  Emits `UNKNOWN_CODESYSTEM_VERSION`
-/// (with `x-caused-by-unknown-system`) when the pin can't be resolved.
+/// When the caller provides **no** version, check whether the value set
+/// pins a version of `system_url` that nobody has loaded: [`unknown_vs_pins`]
+/// for the stored versions. A code the code system does not have at all is
+/// reported too (`Unknown_Code_in_Version`).
 ///
-/// Returns `None` when there is no issue (versionless include, pin resolves
-/// OK, or no VS compose context).
+/// Returns `None` when there is no issue.
 async fn detect_vs_pin_unknown(
     client: &tokio_postgres::Client,
     system_url: &str,
+    code: &str,
     compose_json: Option<&str>,
+    unknown_pins: &[String],
+    found: bool,
     system_loc: &str,
-) -> Option<(
-    Vec<crate::types::ValidationIssue>,
-    Option<String>,
-    Option<String>,
-)> {
-    let inc_ver = compose_json
-        .and_then(|cj| vs_pinned_include_version(cj, system_url))
-        .and_then(|pin| pin)?; // only when the include has an explicit version
-
-    // Build candidates for resolution
-    let sql = format!(
-        "SELECT id, version FROM code_systems WHERE url = $1 ORDER BY {}",
-        crate::backends::cs_precedence_order_by("code_systems")
-    );
-    let rows = client.query(&sql, &[&system_url]).await.ok()?;
-    let candidates: Vec<(String, Option<String>)> = rows
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-        .collect();
-
-    if candidates.is_empty() {
+) -> Option<VersionConflict> {
+    let versions = vs_pins_to_check(system_url, compose_json, unknown_pins, found);
+    if versions.is_empty() {
         return None;
     }
-
-    // If the pin resolves to a stored version, there is no issue.
-    if resolve_ver_against_candidates(&candidates, &inc_ver).is_some() {
-        return None;
+    let candidates = cs_versions_by_precedence(client, system_url).await?;
+    let (mut issues, caused_by, echo_version) =
+        unknown_vs_pins(&candidates, system_url, versions, system_loc)?;
+    if !found && !is_code_in_cs(client, system_url, code).await {
+        issues.insert(
+            0,
+            crate::backends::unknown_code_issue(
+                system_url,
+                code,
+                echo_version.as_deref(),
+                system_loc,
+            ),
+        );
     }
-
-    // Pin doesn't exist → report it as unknown.
-    let all_versions = cs_all_stored_versions(client, system_url).await;
-    let valid_str = format_valid_versions_msg(&all_versions);
-    let error_text = format!(
-        "A definition for CodeSystem '{system_url}' version '{inc_ver}' could not be found, \
-         so the code cannot be validated. Valid versions: {valid_str}"
-    );
-    let issues = vec![crate::types::ValidationIssue {
-        severity: "error".into(),
-        fhir_code: "not-found".into(),
-        tx_code: "not-found".into(),
-        text: error_text,
-        expression: Some(system_loc.into()),
-        location: Some(system_loc.into()),
-        message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
-    }];
-    let caused_by = Some(format!("{system_url}|{inc_ver}"));
-    // Echo the highest stored version when pin doesn't exist.
-    let echo_version = candidates.iter().find_map(|(_, v)| v.clone());
     Some((issues, caused_by, echo_version))
 }
 
 // ── Response builder ──────────────────────────────────────────────────────────
-
-// Keep all message-format inputs explicit so the IG-fixture text strings are
-// composed in one place — mirrors the SQLite helper at
-// `sqlite/value_set.rs:6977`. Pure function, no I/O.
-//
-// `is_inactive_in_underlying_cs` is set when the code is NOT in the expansion
-// (`found.is_none()`) but IS present in the underlying CodeSystem with an
-// inactive status. The IG fixtures (e.g. `inactive/validate-inactive-2a`)
-// expect three additional issues in that case: a business-rule "...is valid
-// but is not active" error, the not-in-vs error, and a code-comment "...has a
-// status of inactive..." warning.
-//
-// `code_unknown_in_cs` is the union signal: true when the code is unknown
-// either anywhere in the underlying CS or only at the requested version.
-// `code_unknown_at_version_only` is true when the code DOES exist in the CS
-// (just not at the caller's pinned version) — in that case the IG fixtures
-// still echo `system` and `version` (without `display`).
-#[allow(clippy::too_many_arguments)]
-fn finish_validate_code_response(
-    found: Option<ExpansionContains>,
-    code: &str,
-    url: &str,
-    expected_display: Option<&str>,
-    system_for_msg: Option<&str>,
-    is_abstract: bool,
-    is_inactive: bool,
-    vs_version: Option<&str>,
-    is_inactive_in_underlying_cs: bool,
-    code_unknown_in_cs: bool,
-    code_unknown_at_version_only: bool,
-    cs_version_for_msg: Option<&str>,
-    req_version_hint: Option<&str>,
-    lenient_display: bool,
-    cs_is_fragment: bool,
-    cs_display_lookup: Option<&str>,
-    normalized_code: Option<&str>,
-) -> Result<ValidateCodeResponse, HtsError> {
-    let qualifier_version: Option<&str> = if found.is_none() {
-        req_version_hint.filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
-    } else {
-        None
-    };
-    let qualified = match (system_for_msg, qualifier_version) {
-        (Some(s), Some(v)) => format!("{s}|{v}#{code}"),
-        (Some(s), None) => format!("{s}#{code}"),
-        (None, _) => code.to_string(),
-    };
-    let qualified_with_display = match (system_for_msg, expected_display, qualifier_version) {
-        (Some(s), Some(d), Some(v)) => format!("{s}|{v}#{code} ('{d}')"),
-        (Some(s), Some(d), None) => format!("{s}#{code} ('{d}')"),
-        _ => qualified.clone(),
-    };
-    let url_with_version = match vs_version {
-        Some(v) => format!("{url}|{v}"),
-        None => url.to_string(),
-    };
-    let mut issues: Vec<crate::types::ValidationIssue> = Vec::new();
-    match found {
-        None => {
-            // Fragment short-circuit: unknown code in a fragment CS becomes a
-            // single warning (result=true) per IG `fragment/validation-*-bad-code`.
-            if cs_is_fragment && code_unknown_in_cs {
-                if let Some(sys) = system_for_msg {
-                    let cs_text = match cs_version_for_msg {
-                        Some(v) => format!(
-                            "Unknown Code '{code}' in the CodeSystem '{sys}' version '{v}' - note that the code system is labeled as a fragment, so the code may be valid in some other fragment"
-                        ),
-                        None => format!(
-                            "Unknown Code '{code}' in the CodeSystem '{sys}' - note that the code system is labeled as a fragment, so the code may be valid in some other fragment"
-                        ),
-                    };
-                    return Ok(ValidateCodeResponse {
-                        result: true,
-                        message: None,
-                        display: None,
-                        system: Some(sys.to_string()),
-                        cs_version: cs_version_for_msg.map(|s| s.to_string()),
-                        inactive: None,
-                        issues: vec![crate::types::ValidationIssue {
-                            severity: "warning".into(),
-                            fhir_code: "code-invalid".into(),
-                            tx_code: "invalid-code".into(),
-                            text: cs_text,
-                            expression: Some("Coding.code".into()),
-                            location: Some("Coding.code".into()),
-                            message_id: Some("UNKNOWN_CODE_IN_FRAGMENT".into()),
-                        }],
-                        caused_by_unknown_system: None,
-                        concept_status: None,
-                        normalized_code: None,
-                    });
-                }
-            }
-            let not_in_vs_text = format!(
-                "The provided code '{qualified_with_display}' was not found in the value set '{url_with_version}'"
-            );
-            // Code is valid in underlying CS but inactive, and the VS filtered
-            // it out — emit the business-rule "valid but not active" error.
-            if is_inactive_in_underlying_cs {
-                issues.push(crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-rule".into(),
-                    text: format!("The concept '{code}' is valid but is not active"),
-                    expression: Some("Coding.code".into()),
-                    location: None,
-                    message_id: Some("STATUS_CODE_WARNING_CODE".into()),
-                });
-            }
-            issues.push(crate::types::ValidationIssue {
-                severity: "error".into(),
-                fhir_code: "code-invalid".into(),
-                tx_code: "not-in-vs".into(),
-                text: not_in_vs_text.clone(),
-                expression: Some("Coding.code".into()),
-                location: None,
-                message_id: Some("None_of_the_provided_codes_are_in_the_value_set_one".into()),
-            });
-            // Companion issue when the code is not in the underlying CS at all
-            // but the CS itself is loaded.
-            if code_unknown_in_cs && cs_version_for_msg.is_some() {
-                if let Some(sys) = system_for_msg {
-                    let cs_text = match cs_version_for_msg {
-                        Some(v) => {
-                            format!("Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'")
-                        }
-                        None => format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
-                    };
-                    issues.push(crate::types::ValidationIssue {
-                        severity: "error".into(),
-                        fhir_code: "code-invalid".into(),
-                        tx_code: "invalid-code".into(),
-                        text: cs_text,
-                        expression: Some("Coding.code".into()),
-                        location: None,
-                        message_id: Some("Unknown_Code_in_Version".into()),
-                    });
-                }
-            }
-            if is_inactive_in_underlying_cs {
-                issues.push(crate::types::ValidationIssue {
-                    severity: "warning".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-comment".into(),
-                    text: format!(
-                        "The concept '{code}' has a status of inactive and its use should be reviewed"
-                    ),
-                    expression: Some("Coding".into()),
-                    location: Some("Coding".into()),
-                    message_id: Some("INACTIVE_CONCEPT_FOUND".into()),
-                });
-            }
-            let mut texts: Vec<&str> = issues.iter().map(|i| i.text.as_str()).collect();
-            texts.sort();
-            let message = texts.join("; ");
-            let (echo_display, echo_system) = if !code_unknown_in_cs {
-                let disp = expected_display
-                    .map(str::to_string)
-                    .or_else(|| cs_display_lookup.map(str::to_string));
-                (disp, system_for_msg.map(str::to_string))
-            } else if code_unknown_at_version_only {
-                (None, system_for_msg.map(str::to_string))
-            } else {
-                (None, None)
-            };
-            Ok(ValidateCodeResponse {
-                result: false,
-                message: Some(message),
-                display: echo_display,
-                system: echo_system,
-                cs_version: if !code_unknown_in_cs || code_unknown_at_version_only {
-                    cs_version_for_msg.map(|s| s.to_string())
-                } else {
-                    None
-                },
-                inactive: if is_inactive_in_underlying_cs {
-                    Some(true)
-                } else {
-                    None
-                },
-                issues,
-                caused_by_unknown_system: None,
-                concept_status: None,
-                normalized_code: None,
-            })
-        }
-        Some(concept) => {
-            // Abstract / notSelectable concepts: reject with the IG wording.
-            if is_abstract {
-                let abstract_text =
-                    format!("Code '{qualified}' is abstract, and not allowed in this context");
-                let not_in_vs_text = format!(
-                    "The provided code '{qualified}' was not found in the value set '{url_with_version}'"
-                );
-                issues.push(crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-rule".into(),
-                    text: abstract_text.clone(),
-                    expression: Some("Coding.code".into()),
-                    location: None,
-                    message_id: Some("ABSTRACT_CODE_NOT_ALLOWED".into()),
-                });
-                issues.push(crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "code-invalid".into(),
-                    tx_code: "not-in-vs".into(),
-                    text: not_in_vs_text,
-                    expression: Some("Coding.code".into()),
-                    location: None,
-                    message_id: Some("None_of_the_provided_codes_are_in_the_value_set_one".into()),
-                });
-                return Ok(ValidateCodeResponse {
-                    result: false,
-                    message: Some(abstract_text),
-                    display: concept.display,
-                    system: None,
-                    cs_version: concept
-                        .version
-                        .or_else(|| cs_version_for_msg.map(|s| s.to_string())),
-                    inactive: None,
-                    issues,
-                    caused_by_unknown_system: None,
-                    concept_status: None,
-                    normalized_code: None,
-                });
-            }
-            if is_inactive {
-                issues.push(crate::types::ValidationIssue {
-                    severity: "warning".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-comment".into(),
-                    text: format!(
-                        "The concept '{code}' has a status of inactive and its use should be reviewed"
-                    ),
-                    expression: Some("Coding".into()),
-                    location: Some("Coding".into()),
-                    message_id: Some("INACTIVE_CONCEPT_FOUND".into()),
-                });
-            }
-            // Case-insensitive normalisation note (IG `case/case-coding-insensitive-*`).
-            if let Some(canonical) = normalized_code {
-                let cs_qualifier: String = match (system_for_msg, cs_version_for_msg) {
-                    (Some(s), Some(v)) => format!("{s}|{v}"),
-                    (Some(s), None) => s.to_string(),
-                    _ => String::new(),
-                };
-                let text = format!(
-                    "The code '{code}' differs from the correct code '{canonical}' by case. Although the code system '{cs_qualifier}' is case insensitive, implementers are strongly encouraged to use the correct case anyway"
-                );
-                issues.push(crate::types::ValidationIssue {
-                    severity: "information".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-rule".into(),
-                    text,
-                    expression: Some("Coding.code".into()),
-                    location: Some("Coding.code".into()),
-                    message_id: Some("CODE_CASE_DIFFERENCE".into()),
-                });
-            }
-            let mut display_message: Option<String> = None;
-            if let Some(expected) = expected_display {
-                if let Some(actual) = concept.display.as_deref() {
-                    if !actual.eq_ignore_ascii_case(expected) {
-                        let qualified = match system_for_msg {
-                            Some(s) => format!("{s}#{code}"),
-                            None => code.to_string(),
-                        };
-                        let text = format!(
-                            "Wrong Display Name '{expected}' for {qualified}. Valid display is '{actual}' (en) (for the language(s) '--')"
-                        );
-                        display_message = Some(text.clone());
-                        issues.push(crate::types::ValidationIssue {
-                            severity: if lenient_display { "warning" } else { "error" }.into(),
-                            fhir_code: "invalid".into(),
-                            tx_code: "invalid-display".into(),
-                            text,
-                            expression: Some("Coding.display".into()),
-                            location: None,
-                            message_id: Some(
-                                "Display_Name_for__should_be_one_of__instead_of".into(),
-                            ),
-                        });
-                    }
-                }
-            }
-            let has_error = issues.iter().any(|i| i.severity == "error");
-            let message = if !issues.is_empty() {
-                let mut sorted: Vec<&str> = issues.iter().map(|i| i.text.as_str()).collect();
-                sorted.sort();
-                Some(sorted.join("; "))
-            } else {
-                display_message
-            };
-            let req_version_owned = req_version_hint
-                .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
-                .map(|s| s.to_string());
-            let cs_version = req_version_owned
-                .or_else(|| concept.version.clone())
-                .or_else(|| cs_version_for_msg.map(|s| s.to_string()));
-            Ok(ValidateCodeResponse {
-                result: !has_error,
-                message,
-                display: concept.display,
-                system: Some(concept.system),
-                cs_version,
-                inactive: if is_inactive { Some(true) } else { None },
-                issues,
-                caused_by_unknown_system: None,
-                concept_status: None,
-                normalized_code: normalized_code.map(|s| s.to_string()),
-            })
-        }
-    }
-}
 
 // ── Inline-compose expansion cache helpers ───────────────────────────────────
 //
@@ -5643,30 +5791,13 @@ fn finish_validate_code_response(
 // on each request, so repeated EX02/04/05/06/07/08 pool entries (which differ
 // only in count/filter) reuse a single cold-miss expansion.
 
-/// FNV-1a 64-bit hash. Matches `backends/sqlite/value_set.rs:fnv64`.
-fn fnv64(data: &[u8]) -> u64 {
-    const PRIME: u64 = 0x00000100000001B3;
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    let mut h = OFFSET;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(PRIME);
-    }
-    h
-}
-
-/// Canonicalise a `HashMap<String, String>` to a stable key suffix.
-fn canon_map(m: &std::collections::HashMap<String, String>) -> String {
-    if m.is_empty() {
-        return String::new();
-    }
-    let mut entries: Vec<(&String, &String)> = m.iter().collect();
-    entries.sort();
-    entries
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(",")
+/// The version pins of a request, ordered, for a cache key.
+fn version_pins(req: &ExpandRequest) -> [BTreeMap<&String, &String>; 3] {
+    [
+        req.force_system_versions.iter().collect(),
+        req.system_version_defaults.iter().collect(),
+        req.default_value_set_versions.iter().collect(),
+    ]
 }
 
 /// Build a cache key for an inline-compose expansion. Folds the compose body
@@ -5675,54 +5806,44 @@ fn canon_map(m: &std::collections::HashMap<String, String>) -> String {
 /// in — they are post-cache slicing knobs.
 fn build_inline_cache_key(
     compose_str: &str,
-    force_system_versions: &std::collections::HashMap<String, String>,
-    system_version_defaults: &std::collections::HashMap<String, String>,
-    default_value_set_versions: &std::collections::HashMap<String, String>,
     contained: &[serde_json::Value],
-) -> u64 {
-    let contained_str = if contained.is_empty() {
-        String::new()
-    } else {
-        serde_json::to_string(contained).unwrap_or_default()
-    };
-    let canonical = format!(
-        "inline|{compose_str}|{}|{}|{}|{contained_str}",
-        canon_map(force_system_versions),
-        canon_map(system_version_defaults),
-        canon_map(default_value_set_versions),
-    );
-    fnv64(canonical.as_bytes())
+    req: &ExpandRequest,
+) -> String {
+    // The supplements the request and the value set ask for decide what a
+    // filter on a supplement's property selects.
+    let asked: Vec<String> = req
+        .value_set
+        .as_ref()
+        .map(supplement_filters::asked_for)
+        .unwrap_or_default();
+    cache_key(&(
+        "inline",
+        compose_str,
+        contained,
+        version_pins(req),
+        &req.use_supplements,
+        asked,
+    ))
 }
 
 /// Build a cache key for a stored / `?fhir_vs` ValueSet expansion. Same idea
-/// as [`build_inline_cache_key`] but keyed by canonical URL (+ optional
-/// version pin) instead of an inline compose body.
-fn build_url_cache_key(
-    url: &str,
-    value_set_version: Option<&str>,
-    selected_value_set_id: Option<&str>,
-    force_system_versions: &std::collections::HashMap<String, String>,
-    system_version_defaults: &std::collections::HashMap<String, String>,
-    default_value_set_versions: &std::collections::HashMap<String, String>,
-) -> u64 {
-    let canonical = format!(
-        "url|{url}|{}|{}|{}|{}",
-        value_set_version.unwrap_or(""),
-        canon_map(force_system_versions),
-        canon_map(system_version_defaults),
-        canon_map(default_value_set_versions),
-    );
-    // Instance keys occupy a separate namespace from latest-version URL keys.
-    let canonical = match selected_value_set_id {
-        Some(id) => format!("instance:{id}:{canonical}"),
-        None => canonical,
-    };
-    fnv64(canonical.as_bytes())
+/// as [`build_inline_cache_key`] but keyed by which definition is looked up
+/// (canonical URL or instance, version pin, date) instead of an inline
+/// compose body.
+fn build_url_cache_key(url: &str, req: &ExpandRequest) -> String {
+    cache_key(&(
+        "url",
+        url,
+        &req.selected_value_set_id,
+        &req.value_set_version,
+        &req.date,
+        version_pins(req),
+        &req.use_supplements,
+    ))
 }
 
 /// Build the synthetic compose value for a `?fhir_vs` implicit ValueSet
-/// pattern. Factored out so the `OnceCell` cold-miss closure can build it
-/// lazily (only the winning VU does the work).
+/// pattern.
 fn build_implicit_compose_value(cs_url: &str, pattern: &FhirVsPattern) -> serde_json::Value {
     match pattern {
         FhirVsPattern::AllConcepts => serde_json::json!({
@@ -5741,7 +5862,6 @@ fn build_implicit_compose_value(cs_url: &str, pattern: &FhirVsPattern) -> serde_
     }
 }
 
-/// Apply the `max_expansion_size` guardrail to a freshly-computed code list.
 /// Cold-page fast path for purely extensional ValueSets.
 ///
 /// When a `compose` only carries `include[].concept[]` lists (no `filter[]`,
@@ -5768,11 +5888,13 @@ fn build_implicit_compose_value(cs_url: &str, pattern: &FhirVsPattern) -> serde_
 /// so the typical fast path makes zero DB calls.
 async fn compose_page_fast_pg(
     client: &tokio_postgres::Client,
+    backend: &PostgresTerminologyBackend,
     compose_json: Option<&str>,
     offset: usize,
     limit: usize,
     filter: Option<&str>,
 ) -> Result<Option<(Vec<ExpansionContains>, u32)>, HtsError> {
+    let case_flags = &backend.code_case_flags;
     let compose: serde_json::Value = match compose_json {
         Some(s) => match serde_json::from_str(s) {
             Ok(v) => v,
@@ -5785,7 +5907,7 @@ async fn compose_page_fast_pg(
     // two versions of one code apart. A compose that names more than one
     // version of a code system takes the general path, which keeps a code of
     // each version, so that a paged request lists what an unpaged one does.
-    if compose_has_multi_version_pins(compose_json) {
+    if multi_version_pins(&compose) {
         return Ok(None);
     }
 
@@ -5821,67 +5943,118 @@ async fn compose_page_fast_pg(
         }
     }
 
+    // A code system that reserves code spaces has valid codes it does not
+    // define, with displays that supplements give them. A page of the codes
+    // as the compose lists them is not a page of that expansion (#4138), so
+    // the general path answers. One remembered answer per code system.
+    for (system, version) in crate::backends::reserved_code_spaces::enumerated_systems(&compose) {
+        if super::code_system::reserved_code_spaces_on(
+            client,
+            &backend.reserved_code_spaces_cache,
+            &backend.cs_resolved_meta_cache,
+            system,
+            version,
+        )
+        .await?
+        .is_some_and(|spaces| !spaces.is_empty())
+        {
+            return Ok(None);
+        }
+    }
+
+    // The page is built from the codes as the compose writes them. For a
+    // code system that is not case sensitive they may be written in another
+    // case than it stores them: those are put in the stored spelling first
+    // (#4130), with one statement for all the codes of a code system. What is
+    // known about a code system is remembered, so that this costs a case
+    // sensitive one nothing after the first request, and a compose whose
+    // codes have no letters nothing at all.
+    let mut spellings = crate::backends::code_case::ComposeSpellings::new();
+    for system in crate::backends::code_case::compose_systems_with_codes(&compose) {
+        if !super::code_case::url_is_case_insensitive(client, case_flags, &system.0).await {
+            continue;
+        }
+        let Some(system_id) =
+            resolve_compose_system_id(client, &system.0, system.1.as_deref()).await?
+        else {
+            continue;
+        };
+        let codes = crate::backends::code_case::compose_codes(&compose, &system);
+        let map = super::code_case::system_spellings(client, Some(case_flags), &system_id, &codes)
+            .await?;
+        if !map.is_empty() {
+            spellings.insert(system, map);
+        }
+    }
+    let compose = if spellings.is_empty() {
+        compose
+    } else {
+        let mut respelled = compose.clone();
+        crate::backends::code_case::respell_compose(&mut respelled, &spellings);
+        respelled
+    };
+    let includes = match compose["include"].as_array() {
+        Some(a) => a,
+        None => return Ok(None),
+    };
+
     // Collect (system_url, code, embedded_display) triples in compose order.
-    let mut all_triples: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut all_triples: Vec<(&str, &str, Option<&str>)> = Vec::new();
+    let mut listed = HashSet::new();
     for inc in includes {
         let system_url = match inc["system"].as_str() {
-            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(s) if !s.is_empty() => s,
             _ => continue,
         };
         if let Some(concepts) = inc["concept"].as_array() {
             for c in concepts {
                 if let Some(code) = c["code"].as_str() {
-                    let display = c["display"].as_str().map(|s| s.to_owned());
-                    all_triples.push((system_url.clone(), code.to_owned(), display));
+                    let version = inc["version"].as_str();
+                    if !listed.insert((inc["system"].as_str(), version, code)) {
+                        continue;
+                    }
+                    all_triples.push((system_url, code, c["display"].as_str()));
                 }
             }
         }
-    }
-
-    // A code listed by two includes is in the expansion once. (One version
-    // per code system here: see the check above.)
-    {
-        let mut seen: HashSet<(String, String)> = HashSet::with_capacity(all_triples.len());
-        all_triples.retain(|(sys, code, _)| seen.insert((sys.clone(), code.clone())));
     }
 
     // Apply exclusions (pure code-based, no DB).
     if let Some(excl) = compose["exclude"].as_array() {
         if !excl.is_empty() {
-            let mut exclude_set: HashSet<(String, String)> = HashSet::new();
+            let mut exclude_set: HashSet<(&str, &str)> = HashSet::new();
             for exc in excl {
-                let sys = exc["system"].as_str().unwrap_or("").to_owned();
+                let sys = exc["system"].as_str().unwrap_or("");
                 if let Some(concepts) = exc["concept"].as_array() {
                     for c in concepts {
                         if let Some(code) = c["code"].as_str() {
-                            exclude_set.insert((sys.clone(), code.to_owned()));
+                            exclude_set.insert((sys, code));
                         }
                     }
                 }
             }
-            all_triples
-                .retain(|(sys, code, _)| !exclude_set.contains(&(sys.clone(), code.clone())));
+            all_triples.retain(|(sys, code, _)| !exclude_set.contains(&(*sys, *code)));
         }
     }
+
+    // Each code once, the first one, as in the full expansion: before the
+    // text filter, which may match the display of a later repeat only.
+    // (One version per code system here: see the check above.)
+    let mut seen = HashSet::with_capacity(all_triples.len());
+    all_triples.retain(|(sys, code, _)| seen.insert((*sys, *code)));
 
     // Apply text filter against compose-embedded code and display — pure
     // in-memory, no DB required. Mirrors the SQLite path's behaviour for
     // VSAC ValueSets that the local DB doesn't carry every code for.
     if let Some(f) = filter {
         let lower = f.to_lowercase();
-        all_triples.retain(|(_, code, display)| {
-            code.to_lowercase().contains(&lower)
-                || display
-                    .as_deref()
-                    .map(|d| d.to_lowercase().contains(&lower))
-                    .unwrap_or(false)
-        });
+        all_triples.retain(|(_, code, display)| matches_text(code, *display, &lower));
     }
 
     let total = all_triples.len() as u32;
 
     // Paginate.
-    let page_triples: Vec<(String, String, Option<String>)> =
+    let page_triples: Vec<(&str, &str, Option<&str>)> =
         all_triples.into_iter().skip(offset).take(limit).collect();
 
     if page_triples.is_empty() {
@@ -5891,17 +6064,17 @@ async fn compose_page_fast_pg(
     // Build result. Use the compose-embedded display when present; only fall
     // back to a DB lookup when the compose entry omitted it (rare for VSAC).
     let mut result = Vec::with_capacity(page_triples.len());
-    let mut system_id_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut system_id_cache: HashMap<&str, Option<String>> = HashMap::new();
 
-    for (system_url, code, embedded_display) in &page_triples {
-        let display = if embedded_display.is_some() {
-            embedded_display.clone()
+    for (system_url, code, embedded_display) in page_triples {
+        let display = if let Some(display) = embedded_display {
+            Some(display.to_owned())
         } else {
             let system_id = if let Some(sid) = system_id_cache.get(system_url) {
                 sid.clone()
             } else {
                 let sid = resolve_system_id_pg(client, system_url).await?;
-                system_id_cache.insert(system_url.clone(), sid.clone());
+                system_id_cache.insert(system_url, sid.clone());
                 sid
             };
             if let Some(sid) = system_id {
@@ -5919,9 +6092,9 @@ async fn compose_page_fast_pg(
         };
 
         result.push(ExpansionContains {
-            system: system_url.clone(),
+            system: system_url.to_owned(),
             version: None,
-            code: code.clone(),
+            code: code.to_owned(),
             display,
             is_abstract: None,
             inactive: None,
@@ -5940,7 +6113,7 @@ async fn compose_page_fast_pg(
 /// behaviour). `implicit` toggles the diagnostic message phrasing to match
 /// the prior call-site error texts byte-for-byte.
 fn enforce_cap(
-    codes: &[ExpansionContains],
+    codes: usize,
     cap_enforced: bool,
     max_expansion_size: Option<u32>,
     implicit: bool,
@@ -5949,70 +6122,100 @@ fn enforce_cap(
         return Ok(());
     }
     if let Some(limit) = max_expansion_size {
-        if codes.len() as u64 > u64::from(limit) {
+        if codes as u64 > u64::from(limit) {
             let prefix = if implicit {
                 "Implicit ValueSet expansion"
             } else {
                 "ValueSet expansion"
             };
-            return Err(HtsError::expansion_too_costly(prefix, codes.len(), limit));
+            return Err(HtsError::expansion_too_costly(prefix, codes, limit));
         }
     }
     Ok(())
 }
 
-/// Fast-path cache read — looks up `key` under the HashMap's read lock and
-/// returns the cached `Arc<Vec<…>>` only when the cell exists AND has been
-/// fully initialized. Never creates a new cell. Used to skip pool
-/// acquisition on warm hits.
-///
-/// **Why this matters:** the bench dispatches 50 VUs at vu=50 against a
-/// 16-connection deadpool. Without this helper, `expand()` acquired a pool
-/// connection at the top of the function regardless of whether the cache
-/// would hit; 50 VUs would compete for 16 slots even when every request
-/// was a sub-millisecond warm hit. The iter-4+5 PG log shows EX01 was at
-/// 123 RPS even though the cache was fully populated — the bottleneck was
-/// pool contention on warm-hit, not compute.
-fn cache_get_initialized(
-    cache: &super::ComposeExpansionCache,
-    key: u64,
-) -> Option<std::sync::Arc<Vec<ExpansionContains>>> {
-    let g = cache.read().ok()?;
-    let cell = g.get(&key)?;
-    cell.get().cloned()
+/// Most codes that a text filter reads on the thread of the request; that
+/// takes about a millisecond.
+const INLINE_FILTER_ROWS: usize = 10_000;
+
+/// Whether a code or its display contains `lower`, which is in lower case.
+fn matches_text(code: &str, display: Option<&str>, lower: &str) -> bool {
+    code.to_lowercase().contains(lower) || display.is_some_and(|d| d.to_lowercase().contains(lower))
 }
 
-/// Fetch (or create) the `OnceCell` for `key`. Returns `None` if the cache
-/// is at [`super::PG_COMPOSE_CACHE_MAX`] capacity and the key isn't already
-/// present — callers fall back to an unprotected compute in that branch.
+/// Answers `req` from the shared expansion `codes`; see [`page_within_cap`].
 ///
-/// Single-flight pattern: the cell is the shared rendezvous point. The first
-/// caller to invoke `get_or_try_init` runs the compute closure; subsequent
-/// callers race onto the same cell and `await` its result, then clone the
-/// inner `Arc` in O(1).
-fn cache_cell(
-    cache: &super::ComposeExpansionCache,
-    key: u64,
-) -> Option<std::sync::Arc<tokio::sync::OnceCell<std::sync::Arc<Vec<ExpansionContains>>>>> {
-    // Fast path: read lock, look up; clone Arc on hit.
-    if let Ok(g) = cache.read() {
-        if let Some(cell) = g.get(&key) {
-            return Some(std::sync::Arc::clone(cell));
-        }
+/// A text filter reads the whole set, up to millions of codes. Over
+/// [`INLINE_FILTER_ROWS`] that runs on a blocking thread, so that it does not
+/// hold up other requests, and in one of `slots`, so that there are only so
+/// many at once. Call this with no expansion slot and no connection in hand;
+/// see [`super::FILTER_SLOTS`].
+async fn page_shared(
+    slots: &RequestSlots,
+    codes: Arc<CompactExpansion>,
+    req: &ExpandRequest,
+    implicit: bool,
+) -> Result<ExpandResponse, HtsError> {
+    if req.filter.is_none() || codes.len() <= INLINE_FILTER_ROWS {
+        return page_within_cap(&codes, req, implicit);
     }
-    // Slow path: write lock, re-check then insert empty cell.
-    let mut g = cache.write().ok()?;
-    if let Some(cell) = g.get(&key) {
-        return Some(std::sync::Arc::clone(cell));
+    let slot = slots.acquire().await?;
+    let req = req.clone();
+    tokio::task::spawn_blocking(move || {
+        // Held until the work ends, also when the request is gone by then.
+        let _slot = slot;
+        page_within_cap(&codes, &req, implicit)
+    })
+    .await
+    .map_err(|e| HtsError::Internal(format!("filtering an expansion failed: {e}")))?
+}
+
+/// The `codes` that the text `filter` leaves. Over [`INLINE_FILTER_ROWS`] the
+/// work runs on a blocking thread and in one of `slots`, as in
+/// [`page_shared`]. Call this with no expansion slot and no connection in hand.
+async fn filter_codes(
+    slots: &RequestSlots,
+    mut codes: Vec<ExpansionContains>,
+    filter: &str,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    let lower = filter.to_lowercase();
+    if codes.len() <= INLINE_FILTER_ROWS {
+        codes.retain(|c| matches_text(&c.code, c.display.as_deref(), &lower));
+        return Ok(codes);
     }
-    if g.len() >= super::PG_COMPOSE_CACHE_MAX {
-        // At cap: silently bypass single-flight (cold-miss VU runs unprotected).
-        // Matches the prior cache_put behaviour — warm set wins.
-        return None;
+    let slot = slots.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        // Held until the work ends, also when the request is gone by then.
+        let _slot = slot;
+        codes.retain(|c| matches_text(&c.code, c.display.as_deref(), &lower));
+        codes
+    })
+    .await
+    .map_err(|e| HtsError::Internal(format!("filtering an expansion failed: {e}")))
+}
+
+/// The `codes` that the text `filter` leaves. Over [`INLINE_FILTER_ROWS`] the
+/// work runs on a blocking thread. It runs in `slot`, which the caller has and
+/// gets back, so that the slot stays taken until the work ends, also when the
+/// request is gone by then.
+async fn filter_in_slot(
+    slot: OwnedSemaphorePermit,
+    mut codes: Vec<ExpansionContains>,
+    filter: &str,
+) -> Result<(OwnedSemaphorePermit, Vec<ExpansionContains>), HtsError> {
+    let lower = filter.to_lowercase();
+    let large = codes.len() > INLINE_FILTER_ROWS;
+    let filter = move || {
+        codes.retain(|c| matches_text(&c.code, c.display.as_deref(), &lower));
+        (slot, codes)
+    };
+    if large {
+        tokio::task::spawn_blocking(filter)
+            .await
+            .map_err(|e| HtsError::Internal(format!("filtering an expansion failed: {e}")))
+    } else {
+        Ok(filter())
     }
-    let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
-    g.insert(key, std::sync::Arc::clone(&cell));
-    Some(cell)
 }
 
 /// `(system, code)` of the codes of a flat list that `restriction` leaves out:
@@ -6041,97 +6244,4 @@ async fn dropped_codes(
         }
     }
     Ok(dropped)
-}
-
-/// The cached expansion `codes` without what `restriction` leaves out.
-async fn restricted_expansion(
-    client: &tokio_postgres::Client,
-    codes: &[ExpansionContains],
-    restriction: ExpansionRestriction,
-) -> Result<Vec<ExpansionContains>, HtsError> {
-    let dropped = dropped_codes(client, codes, restriction).await?;
-    let mut kept = codes.to_vec();
-    retain_kept(&mut kept, &dropped);
-    Ok(kept)
-}
-
-impl PostgresTerminologyBackend {
-    /// Answer `req` from the cached expansion `codes`, kept under `key`.
-    ///
-    /// An unrestricted request is a slice of `codes`. A restricted one
-    /// (`activeOnly`, `excludeNotForUI`) is a slice of the restricted form of
-    /// the same expansion, which is built once from `codes` and kept under
-    /// its own key, so that its total and every page of it come from one
-    /// list and later requests need no database round trip.
-    async fn serve_cached_expansion(
-        &self,
-        client: &tokio_postgres::Client,
-        key: u64,
-        codes: &Arc<Vec<ExpansionContains>>,
-        req: &ExpandRequest,
-        restriction: ExpansionRestriction,
-    ) -> Result<ExpandResponse, HtsError> {
-        if !restriction.any() {
-            return Ok(serve_from_cached(codes, req));
-        }
-        if let Some(cell) = cache_cell(&self.inline_compose_cache, restriction.variant_hash(key)) {
-            let kept = cell
-                .get_or_try_init(|| async {
-                    restricted_expansion(client, codes, restriction)
-                        .await
-                        .map(Arc::new)
-                })
-                .await?;
-            return Ok(serve_from_cached(kept, req));
-        }
-        // The cache is full: restrict for this request alone.
-        let kept = restricted_expansion(client, codes, restriction).await?;
-        Ok(serve_from_cached(&kept, req))
-    }
-}
-
-/// Apply request-level filter (substring on code|display) + offset + count to
-/// a cached, unfiltered code list. Returns a fresh `ExpandResponse` whose
-/// `contains` holds at most `count` entries.
-fn serve_from_cached(codes: &[ExpansionContains], req: &ExpandRequest) -> ExpandResponse {
-    let filter_lower = req.filter.as_deref().map(str::to_lowercase);
-    let offset = req.offset.unwrap_or(0) as usize;
-    let count = req.count.map(|c| c as usize).unwrap_or(usize::MAX);
-
-    if let Some(lower) = filter_lower.as_deref() {
-        // Two-pass: count total matching, then page. Single allocator pass via
-        // an iterator over indices keeps memory bounded by `count`.
-        let mut total: u32 = 0;
-        let mut page: Vec<ExpansionContains> = Vec::new();
-        let mut seen: usize = 0;
-        for c in codes.iter() {
-            let m = c.code.to_lowercase().contains(lower)
-                || c.display
-                    .as_deref()
-                    .map(|d| d.to_lowercase().contains(lower))
-                    .unwrap_or(false);
-            if m {
-                total = total.saturating_add(1);
-                if seen >= offset && page.len() < count {
-                    page.push(c.clone());
-                }
-                seen += 1;
-            }
-        }
-        ExpandResponse {
-            total: Some(total),
-            offset: req.offset,
-            contains: page,
-            warnings: vec![],
-        }
-    } else {
-        let total = codes.len() as u32;
-        let page: Vec<ExpansionContains> = codes.iter().skip(offset).take(count).cloned().collect();
-        ExpandResponse {
-            total: Some(total),
-            offset: req.offset,
-            contains: page,
-            warnings: vec![],
-        }
-    }
 }

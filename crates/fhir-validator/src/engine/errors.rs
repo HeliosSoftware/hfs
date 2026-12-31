@@ -426,6 +426,13 @@ pub(crate) fn msg_unknown_profile(reference: &str) -> String {
     format!("could not resolve profile '{reference}'")
 }
 
+/// [helios] a canonical pins a version other than the one loaded under its
+/// URL; the loaded one is applied (#3976).
+pub(crate) fn msg_version_not_loaded(reference: &str, requested: &str, loaded: &str) -> String {
+    let url = crate::resolver::strip_canonical_version(reference);
+    format!("version {requested} of '{url}' is not loaded; version {loaded} is applied instead")
+}
+
 /// The reference validator's JSON type vocabulary (`getType`).
 pub(crate) fn json_type_name(v: &Value) -> &'static str {
     match v {

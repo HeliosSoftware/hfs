@@ -1043,7 +1043,7 @@ fn single_item(value: &EvaluationResult) -> Option<&EvaluationResult> {
 }
 
 /// The values of an object's element (none when it is absent).
-fn children<'a>(
+pub(crate) fn children<'a>(
     value: &'a EvaluationResult,
     name: &str,
 ) -> Box<dyn Iterator<Item = &'a EvaluationResult> + 'a> {
@@ -1062,7 +1062,7 @@ fn first_child<'a>(value: &'a EvaluationResult, name: &str) -> Option<&'a Evalua
 }
 
 /// An element's primitive value as a string.
-fn primitive(value: &EvaluationResult, name: &str) -> Option<String> {
+pub(crate) fn primitive(value: &EvaluationResult, name: &str) -> Option<String> {
     first_child(value, name).and_then(string_param)
 }
 
@@ -1090,7 +1090,7 @@ fn is_coding(value: &EvaluationResult) -> bool {
     }
 }
 
-fn is_codeable_concept(value: &EvaluationResult) -> bool {
+pub(crate) fn is_codeable_concept(value: &EvaluationResult) -> bool {
     match fhir_type(value) {
         Some(t) => t == "CodeableConcept",
         None => matches!(value, EvaluationResult::Object { map, .. }

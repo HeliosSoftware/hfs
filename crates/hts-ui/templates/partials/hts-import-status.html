@@ -47,7 +47,7 @@
   <p class="query-empty">{{ chrome.i18n.t("hts-import-too-large-hint") }}</p>
 {% else if view.is_rejected %}
   <p class="notice notice--warn">
-    {{ chrome.i18n.t("hts-import-status-rejected") }}
+    {% if view.is_timed_out() %}{{ chrome.i18n.t("hts-import-status-timed-out") }}{% else %}{{ chrome.i18n.t("hts-import-status-rejected") }}{% endif %}
     <span class="tag tag--excluded">{{ chrome.i18n.t("hts-import-tag-error") }}</span>
   </p>
   {% if let Some(outcome) = view.outcome %}
@@ -55,7 +55,17 @@
       {% include "partials/hts-outcome.html" %}
     </div>
   {% endif %}
+  {#- A timeout is not a refusal: part of the Bundle may be stored, so the
+      "nothing was written" note must not show. The status is passed as text
+      to keep it out of locale number formatting. -#}
+  {% if view.is_timed_out() %}
+  <p class="query-empty">{{ chrome.i18n.t("hts-import-timed-out-note") }}</p>
+  {% else %}
+  {% if let Some(status) = view.unexplained_status %}
+  <p class="query-empty">{{ chrome.i18n.t_arg("hts-import-http-status-note", "status", status.to_string()) }}</p>
+  {% endif %}
   <p class="query-empty">{{ chrome.i18n.t("hts-import-rejected-note") }}</p>
+  {% endif %}
   {% if !view.issues.is_empty() %}
     <div class="field">
       <details>

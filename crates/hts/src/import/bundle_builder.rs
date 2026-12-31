@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::import::bundle_parser::{
     ParsedBundle, ParsedCodeSystem, ParsedConcept, ParsedDesignation, ParsedProperty,
 };
+use crate::import::hierarchy_edges::HierarchyProperties;
 
 /// Metadata for a single CodeSystem emitted by an importer.
 #[derive(Debug, Clone)]
@@ -126,6 +127,7 @@ pub(crate) fn build_parsed_code_system(
             status: meta.status.to_owned(),
             content: meta.content.to_owned(),
             concepts: parsed_concepts,
+            hierarchy_properties: HierarchyProperties::default(),
             resource_json: build_code_system_resource(meta, &[]),
             // Native importers (SNOMED RF2, LOINC, RxNorm, ICD-10-CM, …) load a
             // terminology from its publisher's own distribution, so they are
@@ -148,13 +150,14 @@ fn parsed_property(code: &str, value_key: &str, value: &str) -> ParsedProperty {
         "valueDateTime" => "dateTime",
         _ => "string",
     };
-    let is_parent_edge = code == "parent" && value_type == "code";
     ParsedProperty {
         code: code.to_owned(),
         value_type: value_type.to_owned(),
         value: value.to_owned(),
-        is_parent_edge,
-        parent_code_value: is_parent_edge.then(|| value.to_owned()),
+        // A native importer names its properties itself and declares none:
+        // only the standard codes state an edge.
+        edge: HierarchyProperties::standard_kind(code, value_type),
+        edge_code: None,
     }
 }
 
@@ -196,6 +199,11 @@ pub(crate) fn build_code_system_resource(
     }
     if let Some(v) = meta.title {
         obj.insert("title".into(), json!(v));
+    }
+    // What the code system says about the case of its codes, where that is
+    // known: a CodeSystem that leaves it out is read as not case sensitive.
+    if let Some(case_sensitive) = crate::import::known_case_sensitivity(meta.url) {
+        obj.insert("caseSensitive".into(), json!(case_sensitive));
     }
     if !concepts.is_empty() {
         obj.insert(

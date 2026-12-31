@@ -44,27 +44,12 @@ impl ExpansionRestriction {
     /// The key under which the restricted form of a cached expansion is kept,
     /// next to the unrestricted one. `\u{1}` cannot occur in a canonical URL
     /// or in a hash, so the key cannot name another expansion.
-    #[cfg(feature = "sqlite")]
     pub(crate) fn variant_key(self, base: &str) -> String {
         format!(
             "{base}\u{1}restrict:{}{}",
             if self.active_only { "a" } else { "" },
             if self.exclude_not_for_ui { "n" } else { "" },
         )
-    }
-
-    /// Mixed into a numeric cache key, for the caches that hash theirs.
-    #[cfg(feature = "postgres")]
-    pub(crate) fn variant_hash(self, base: u64) -> u64 {
-        let salt: u64 = match (self.active_only, self.exclude_not_for_ui) {
-            (false, false) => return base,
-            (true, false) => 0x9E37_79B9_7F4A_7C15,
-            (false, true) => 0xC2B2_AE3D_27D4_EB4F,
-            (true, true) => 0x1656_67B1_9E37_79F9,
-        };
-        (base ^ salt)
-            .rotate_left(17)
-            .wrapping_mul(0x0000_0100_0000_01B3)
     }
 }
 
@@ -255,17 +240,8 @@ mod tests {
                 exclude_not_for_ui,
             },
         );
-        #[cfg(feature = "sqlite")]
-        {
-            let strings: HashSet<String> = all.iter().map(|r| r.variant_key("k")).collect();
-            assert_eq!(strings.len(), 4);
-        }
-        #[cfg(feature = "postgres")]
-        {
-            let hashes: HashSet<u64> = all.iter().map(|r| r.variant_hash(42)).collect();
-            assert_eq!(hashes.len(), 4);
-            assert_eq!(all[0].variant_hash(42), 42);
-        }
+        let keys: HashSet<String> = all.iter().map(|r| r.variant_key("k")).collect();
+        assert_eq!(keys.len(), 4);
         assert!(!all[0].any() && all[1..].iter().all(|r| r.any()));
     }
 

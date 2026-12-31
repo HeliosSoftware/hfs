@@ -215,6 +215,45 @@ async fn body_limit_applies_to_decompressed_size() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+/// The entry cap of `POST /` counts the decompressed entries: a small gzip
+/// body cannot carry more of them through the full middleware stack.
+#[tokio::test]
+async fn batch_entry_cap_applies_to_a_gzip_body() {
+    for (entries, expected) in [
+        (1000, StatusCode::OK),
+        (1001, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let bundle = json!({
+            "resourceType": "Bundle",
+            "type": "batch",
+            "entry": vec![json!({}); entries]
+        });
+        let compressed = gzip_bytes(&serde_json::to_vec(&bundle).unwrap());
+        assert!(compressed.len() < 1024, "{} bytes", compressed.len());
+
+        let response = test_app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/fhir+json")
+                    .header("content-encoding", "gzip")
+                    .body(Body::from(compressed))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), expected, "{entries} entries");
+        let json: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        if expected == StatusCode::OK {
+            assert_eq!(json["entry"].as_array().unwrap().len(), entries);
+        } else {
+            assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn body_limit_applies_to_plain_requests() {
     let app = app_with_config(HtsConfig {

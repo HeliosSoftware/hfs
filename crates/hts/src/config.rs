@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use helios_persistence::core::database_url::redact_database_url;
 
+use crate::operations::batch::MAX_BATCH_SLOTS;
+
 // ── Top-level CLI ─────────────────────────────────────────────────────────────
 
 /// Top-level CLI for the Helios Terminology Server.
@@ -106,6 +108,29 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_MAX_SEARCH_PAGE_BYTES", default_value = "10485760")]
     pub max_search_page_bytes: usize,
 
+    /// How many batches (`POST /`, `ValueSet/$batch-validate-code` and
+    /// `CodeSystem/$batch-validate-code` together) may run at once, from 1 to
+    /// 256. Another one waits up to 5 s and is then refused with HTTP 503. At
+    /// most 4 times this number wait; any beyond that are refused at once.
+    /// Each running batch may hold 8 MiB of results. A batch counts until its
+    /// answer is computed: an answer being sent, also up to 8 MiB, is held on
+    /// top of those, for as long as the client takes to read it.
+    #[arg(long, env = "HTS_BATCH_SLOTS", default_value = "16",
+          value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_BATCH_SLOTS)))]
+    pub batch_slots: u32,
+
+    /// Bytes of computed ValueSet expansions the PostgreSQL backend keeps in
+    /// memory, so that another page or filter of the same expansion is not
+    /// computed again. A code takes about 75 bytes; one expansion may take
+    /// half of the total, and a larger one is not kept. Once it is full, a
+    /// new expansion evicts others. The SQLite backend does not use it.
+    #[arg(
+        long,
+        env = "HTS_EXPANSION_CACHE_BYTES",
+        default_value_t = DEFAULT_EXPANSION_CACHE_BYTES
+    )]
+    pub expansion_cache_bytes: usize,
+
     /// Maximum number of codes allowed in a single ValueSet expansion.
     /// Requests that would exceed this limit receive HTTP 422 with issue
     /// code `too-costly`.
@@ -118,6 +143,13 @@ pub struct HtsConfig {
     /// below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`.
     #[arg(long, env = "HTS_MAX_EXPANSION_SIZE_CEILING", default_value = "100000")]
     pub max_expansion_size_ceiling: u32,
+
+    /// Maximum number of rows one evaluation of a ValueSet `compose` may read
+    /// across its include, exclude and `valueSet` clauses. Applies with or
+    /// without `count`; past it the request receives HTTP 422 with issue code
+    /// `too-costly`.
+    #[arg(long, env = "HTS_MAX_COMPOSE_ROWS", default_value = "3000000")]
+    pub max_compose_rows: usize,
 
     /// Directory of terminology distribution files to auto-import on first
     /// run. When set and pointing at an existing directory, the server
@@ -205,8 +237,11 @@ impl fmt::Debug for HtsConfig {
             cors_origins,
             max_body_size,
             max_search_page_bytes,
+            batch_slots,
+            expansion_cache_bytes,
             max_expansion_size,
             max_expansion_size_ceiling,
+            max_compose_rows,
             bootstrap_dir,
             bootstrap_batch_size,
             import_languages,
@@ -229,8 +264,11 @@ impl fmt::Debug for HtsConfig {
             .field("cors_origins", cors_origins)
             .field("max_body_size", max_body_size)
             .field("max_search_page_bytes", max_search_page_bytes)
+            .field("batch_slots", batch_slots)
+            .field("expansion_cache_bytes", expansion_cache_bytes)
             .field("max_expansion_size", max_expansion_size)
             .field("max_expansion_size_ceiling", max_expansion_size_ceiling)
+            .field("max_compose_rows", max_compose_rows)
             .field("bootstrap_dir", bootstrap_dir)
             .field("bootstrap_batch_size", bootstrap_batch_size)
             .field("import_languages", import_languages)
@@ -257,6 +295,17 @@ impl HtsConfig {
 /// Default for `HTS_MAX_SEARCH_PAGE_BYTES`: 10 MiB.
 pub const DEFAULT_MAX_SEARCH_PAGE_BYTES: usize = 10 * 1024 * 1024;
 
+/// Default for `HTS_MAX_COMPOSE_ROWS`. Admits a value set of the whole of
+/// SNOMED CT, RxNorm, LOINC and ICD-10-CM, about 1.1 million concepts.
+pub const DEFAULT_MAX_COMPOSE_ROWS: usize = 3_000_000;
+/// Default for `HTS_EXPANSION_CACHE_BYTES`: 1 GiB.
+///
+/// About 14 million codes: several whole code systems of the size of
+/// SNOMED CT, or the 10,000-code expansions of more than 1,400 different
+/// composes. With less than clients keep asking for, their next page is a full
+/// computation instead of a memory read.
+pub const DEFAULT_EXPANSION_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+
 impl Default for HtsConfig {
     fn default() -> Self {
         Self {
@@ -270,8 +319,11 @@ impl Default for HtsConfig {
             cors_origins: "*".into(),
             max_body_size: 10 * 1024 * 1024, // 10MB
             max_search_page_bytes: DEFAULT_MAX_SEARCH_PAGE_BYTES,
+            batch_slots: crate::operations::batch::BATCH_SLOTS as u32,
+            expansion_cache_bytes: DEFAULT_EXPANSION_CACHE_BYTES,
             max_expansion_size: 10_000,
             max_expansion_size_ceiling: 100_000,
+            max_compose_rows: DEFAULT_MAX_COMPOSE_ROWS,
             bootstrap_dir: String::new(),
             bootstrap_batch_size: 5000,
             import_languages: String::new(),
@@ -624,6 +676,49 @@ impl fmt::Debug for ImportArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_compose_rows_can_be_set_and_defaults_to_three_million() {
+        let parse = |args: &[&str]| HtsConfig::try_parse_from(args).map(|c| c.max_compose_rows);
+        assert_eq!(
+            parse(&["hts", "--max-compose-rows", "5000000"]).unwrap(),
+            5_000_000
+        );
+        assert_eq!(HtsConfig::default().max_compose_rows, 3_000_000);
+        // clap's default is a literal of its own.
+        if std::env::var_os("HTS_MAX_COMPOSE_ROWS").is_none() {
+            assert_eq!(parse(&["hts"]).unwrap(), DEFAULT_MAX_COMPOSE_ROWS);
+        }
+    }
+
+    #[test]
+    fn the_batch_slots_go_from_1_to_256() {
+        let parse = |slots: &str| HtsConfig::try_parse_from(["hts", "--batch-slots", slots]);
+        assert_eq!(parse("9").unwrap().batch_slots, 9);
+        assert_eq!(parse("1").unwrap().batch_slots, 1);
+        assert_eq!(parse("256").unwrap().batch_slots, 256);
+        for refused in ["0", "257"] {
+            let error = parse(refused).expect_err(refused).to_string();
+            assert!(error.contains("1..=256"), "{error}");
+        }
+        let unset = HtsConfig::try_parse_from(["hts"]).unwrap().batch_slots;
+        assert_eq!((unset, HtsConfig::default().batch_slots), (16, 16));
+    }
+
+    #[test]
+    fn the_expansion_cache_takes_one_gibibyte_unless_set() {
+        let gib = 1024 * 1024 * 1024;
+        let bytes = |args: &[&str]| {
+            HtsConfig::try_parse_from([&["hts"], args].concat())
+                .unwrap()
+                .expansion_cache_bytes
+        };
+        assert_eq!(
+            (bytes(&[]), HtsConfig::default().expansion_cache_bytes),
+            (gib, gib)
+        );
+        assert_eq!(bytes(&["--expansion-cache-bytes", "5"]), 5);
+    }
 
     #[test]
     fn detect_tgz_extension() {

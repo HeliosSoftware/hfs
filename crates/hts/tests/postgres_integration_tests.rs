@@ -1619,8 +1619,8 @@ async fn expand_max_expansion_size_returns_too_costly() {
         .unwrap_err();
 
     assert!(
-        matches!(err, HtsError::TooCostly(_)),
-        "Should return TooCostly when expansion exceeds limit, got: {err:?}"
+        matches!(err, HtsError::ExpansionTooCostly(_)),
+        "Should return ExpansionTooCostly when expansion exceeds limit, got: {err:?}"
     );
 }
 

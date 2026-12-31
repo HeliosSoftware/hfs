@@ -101,6 +101,18 @@ pub trait CodeSystemOperations: Send + Sync {
         Ok(!hits.is_empty())
     }
 
+    /// True when the code system `url` is one the request supplies
+    /// (`tx-resource`) and this backend answers for from the request, not
+    /// from the store. Only the backend of such a request
+    /// ([`crate::backends::supplied::Overlay`]) ever says so, and only once
+    /// it has been asked about the code system ([`Self::code_system_exists`]).
+    ///
+    /// For the places that word an answer differently for a code system the
+    /// server does not hold itself.
+    fn supplied_with_request(&self, _url: &str) -> bool {
+        false
+    }
+
     /// Return the stored `language` value for the CodeSystem with the given URL.
     ///
     /// Hot-path helper for `$lookup`: previously this fact was extracted via a
@@ -116,6 +128,27 @@ pub trait CodeSystemOperations: Send + Sync {
         url: &str,
     ) -> Result<Option<String>, HtsError> {
         let _ = (ctx, url);
+        Ok(None)
+    }
+
+    /// The code spaces the code system `url` reserves for users to define
+    /// their own codes (`codesystem-reservedCodeSpace`), read from the
+    /// version `version`, or from the version the server prefers when none
+    /// is given.
+    ///
+    /// `Ok(None)` when no such code system is stored. Called for a code the
+    /// code system does not define, and by `$expand` for the code systems a
+    /// value set includes, so backends read only the parts of the resource
+    /// that are needed and remember the answer until the next write. The
+    /// default implementation returns `Ok(None)`: a backend that does not
+    /// implement it has no reserved code spaces.
+    async fn reserved_code_spaces(
+        &self,
+        ctx: &TenantContext,
+        url: &str,
+        version: Option<&str>,
+    ) -> Result<Option<std::sync::Arc<super::ReservedCodeSpaces>>, HtsError> {
+        let _ = (ctx, url, version);
         Ok(None)
     }
 
@@ -166,16 +199,19 @@ pub trait CodeSystemOperations: Send + Sync {
         properties: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<PropertyValue>>, HtsError>;
 
-    /// Which of `codes` the CodeSystem at `system_url` lists, in two
-    /// statements whatever the number of codes: one resolves the code system
-    /// (the version asked for, or the one an unversioned reference means),
-    /// one reads the codes.
+    /// Which of `codes` the CodeSystem at `system_url` lists, in a fixed
+    /// number of statements whatever the number of codes: one resolves the
+    /// code system (the version asked for, or the one an unversioned
+    /// reference means), one reads the codes, and, when a code is not there
+    /// as written and the code system is not case sensitive, one more looks
+    /// for the missing codes in another case. A code that is listed in
+    /// another case is returned as it was asked.
     ///
     /// `$translate` checks the targets of its matches with this. It says
     /// what the stored concepts are and nothing about codes a code system
-    /// accepts without listing them (a grammar, another letter case), so a
-    /// caller confirms a code that is not listed with
-    /// [`Self::validate_code`] before it calls the code invalid.
+    /// accepts without listing them (a grammar), so a caller confirms a code
+    /// that is not listed with [`Self::validate_code`] before it calls the
+    /// code invalid.
     async fn concept_codes_present(
         &self,
         ctx: &TenantContext,
@@ -183,6 +219,34 @@ pub trait CodeSystemOperations: Send + Sync {
         version: Option<&str>,
         codes: &[String],
     ) -> Result<crate::types::CodesPresent, HtsError>;
+
+    /// Those of the supplements `urls` whose properties compose filters read
+    /// when a request or a value set asks for them: the stored ones that
+    /// declare properties.
+    async fn supplements_with_properties(
+        &self,
+        _ctx: &TenantContext,
+        _urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        Ok(Vec::new())
+    }
+
+    /// The codes for which a stored supplement of the code system
+    /// `system_url`, in `version`, has a value of its own that passes the
+    /// compose `filter` (for `!=`, `not-in` and `exists` = `false`: one that
+    /// a concept it selects may not have). The supplements are the global
+    /// ones and those of `use_supplements` that declare the property; `None`
+    /// when there are none. The code system need not be stored.
+    async fn codes_filtered_by_supplements(
+        &self,
+        _ctx: &TenantContext,
+        _system_url: &str,
+        _version: Option<&str>,
+        _filter: &serde_json::Value,
+        _use_supplements: &[String],
+    ) -> Result<Option<Vec<String>>, HtsError> {
+        Ok(None)
+    }
 
     /// Look up the `(is_abstract, inactive)` flags for a batch of concept codes
     /// in the given CodeSystem URL.
@@ -346,6 +410,12 @@ pub struct SupplementInfo {
     pub target_url: String,
     pub target_version: Option<String>,
     pub supplement_canonical: String,
+    /// Why the supplement cannot be used, when it states a `caseSensitive`
+    /// other than that of the code system it supplements: a supplement has
+    /// the case sensitivity of its code system. `None` for a supplement that
+    /// does not state it, states the same, or whose code system is not
+    /// stored. Set by the backend; see [`Self::usable`].
+    pub case_conflict: Option<String>,
 }
 
 impl SupplementInfo {
@@ -368,6 +438,34 @@ impl SupplementInfo {
                 Some(v) => format!("{supplement_url}|{v}"),
                 None => supplement_url.to_string(),
             },
+            case_conflict: None,
+        }
+    }
+
+    /// Record what the supplement and the code system it supplements state
+    /// for `caseSensitive` (`None` = not stated). The supplement becomes
+    /// unusable when the two disagree.
+    pub fn with_case_sensitivity(
+        mut self,
+        supplement_states: Option<bool>,
+        code_system_states: Option<bool>,
+    ) -> Self {
+        self.case_conflict = crate::backends::code_case::supplement_case_conflict(
+            &self.supplement_canonical,
+            supplement_states,
+            &self.target_url,
+            code_system_states,
+        );
+        self
+    }
+
+    /// Fails for a supplement that must not be used: one that states a
+    /// `caseSensitive` other than that of the code system it supplements
+    /// (`CODESYSTEM_CS_SUPP_CASE_SENSITIVE`, `invalid` / `invalid-data`).
+    pub fn usable(&self) -> Result<(), HtsError> {
+        match &self.case_conflict {
+            Some(text) => Err(HtsError::InvalidData(text.clone())),
+            None => Ok(()),
         }
     }
 

@@ -50,6 +50,28 @@ pub fn extract_parameter_array(body: &Value) -> Result<Vec<Value>, HtsError> {
     Ok(arr)
 }
 
+/// [`extract_parameter_array`] for a body the caller owns: the `parameter`
+/// array is moved out and not copied.
+pub fn take_parameter_array(mut body: Value) -> Result<Vec<Value>, HtsError> {
+    match body.get("resourceType").and_then(|v| v.as_str()) {
+        Some("Parameters") => {}
+        _ => {
+            return Err(HtsError::InvalidRequest(
+                "Request body must be a FHIR Parameters resource \
+                 (\"resourceType\": \"Parameters\")"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(refusal) = crate::modifiers::find_parameters_refusal(&body) {
+        return Err(refusal.into());
+    }
+    Ok(match body.get_mut("parameter").map(Value::take) {
+        Some(Value::Array(parameters)) => parameters,
+        _ => Vec::new(),
+    })
+}
+
 /// The `parameter` array of the optional body of an instance-level operation.
 ///
 /// A body that is absent or is not a `Parameters` resource contributes no
@@ -79,9 +101,35 @@ pub const MAX_SCALAR_PARAM_BYTES: usize = 8 * 1024;
 /// times as long, plus the base URL and `?v1=`.
 pub const MAX_VCL_URL_BYTES: usize = 3 * crate::vcl::MAX_EXPRESSION_LEN + 64;
 
+/// Most `coding` entries one CodeableConcept parameter may carry.
+///
+/// Every coding is validated and reported on its own (issues, unknown
+/// systems), so the work and the size of the answer grow with the number of
+/// codings, far faster than the request does. A CodeableConcept in a FHIR
+/// resource carries a handful of codings.
+pub const MAX_CODEABLE_CONCEPT_CODINGS: usize = 100;
+
+/// Most `useSupplement` parameters one request may carry. Each one is looked
+/// up on its own.
+pub const MAX_USE_SUPPLEMENTS: usize = 32;
+
+/// Most `property` parameters one request may carry.
+pub const MAX_PROPERTY_PARAMS: usize = 256;
+
+/// Most `include` and `exclude` entries the composes of an inline ValueSet may
+/// hold between them, those of its contained ValueSets included. Each one is
+/// expanded on its own.
+pub const MAX_COMPOSE_ENTRIES: usize = 1000;
+
+/// Most `valueSet[]` references one `include` or `exclude` of an inline
+/// ValueSet may hold. Each one is a whole expansion.
+pub const MAX_COMPOSE_VALUE_SET_REFS: usize = 64;
+
 /// Refuse a parameter list in which any scalar, numbers included, is longer
-/// than [`MAX_SCALAR_PARAM_BYTES`], or in which a `valueBoolean`,
-/// `valueInteger` or `valueDecimal` carries an array or an object.
+/// than [`MAX_SCALAR_PARAM_BYTES`], in which a `valueBoolean`, `valueInteger`
+/// or `valueDecimal` carries an array or an object, or which repeats something
+/// each occurrence of which costs work: more than [`MAX_CODEABLE_CONCEPT_CODINGS`] codings in a
+/// parameter, [`MAX_USE_SUPPLEMENTS`] or [`MAX_PROPERTY_PARAMS`].
 ///
 /// Inline resources (`valueSet`, `tx-resource`, `codeSystem`, a nested
 /// `Parameters`) are not inspected; the request body limit bounds them. A
@@ -90,7 +138,8 @@ pub const MAX_VCL_URL_BYTES: usize = 3 * crate::vcl::MAX_EXPRESSION_LEN + 64;
 ///
 /// ## Errors
 ///
-/// Returns [`HtsError::InvalidRequest`] naming the first offending parameter.
+/// Returns [`HtsError::InvalidRequest`] naming the first parameter with an
+/// oversized scalar, or [`HtsError::TooCostly`] for too many repeats.
 pub fn ensure_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsError> {
     check_scalar_params(params, false)
 }
@@ -103,11 +152,134 @@ pub fn ensure_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsErro
 /// Every other scalar keeps the [`MAX_SCALAR_PARAM_BYTES`] limit, and the
 /// type refusal applies to every parameter, `url` included.
 ///
+/// The composes of inline ValueSets (`valueSet`, `tx-resource`) are checked
+/// with [`ensure_compose_within_limits`] too.
+///
 /// ## Errors
 ///
-/// Returns [`HtsError::InvalidRequest`] naming the first offending parameter.
+/// Those of [`ensure_scalar_params_within_limit`] and
+/// [`ensure_compose_within_limits`].
 pub fn ensure_value_set_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsError> {
-    check_scalar_params(params, true)
+    check_scalar_params(params, true)?;
+    params
+        .iter()
+        .filter_map(|p| p.get("resource"))
+        .try_for_each(ensure_compose_within_limits)
+}
+
+/// Refuse a ValueSet the caller supplied whose compose has more than
+/// [`MAX_COMPOSE_ENTRIES`] entries, or an entry with more than
+/// [`MAX_COMPOSE_VALUE_SET_REFS`] references. Contained ValueSets count
+/// towards the entries. Another kind of resource passes.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub(crate) fn ensure_compose_within_limits(resource: &Value) -> Result<(), HtsError> {
+    let contained = resource.get("contained").and_then(Value::as_array);
+    let value_sets = std::iter::once(resource)
+        .chain(contained.into_iter().flatten())
+        .filter(|r| r.get("resourceType").and_then(Value::as_str) == Some("ValueSet"));
+    let entries = value_sets
+        .filter_map(|vs| vs.get("compose"))
+        .flat_map(|compose| ["include", "exclude"].map(|key| compose.get(key)))
+        .filter_map(|list| list.and_then(Value::as_array))
+        .flatten();
+    let mut count = 0usize;
+    for entry in entries {
+        count += 1;
+        let refs = array_len(entry.get("valueSet"));
+        if refs > MAX_COMPOSE_VALUE_SET_REFS {
+            return Err(HtsError::TooCostly(format!(
+                "An include or exclude of an inline ValueSet may refer to at most \
+                 {MAX_COMPOSE_VALUE_SET_REFS} value sets, got {refs}"
+            )));
+        }
+    }
+    if count > MAX_COMPOSE_ENTRIES {
+        return Err(HtsError::TooCostly(format!(
+            "An inline ValueSet may have at most {MAX_COMPOSE_ENTRIES} include and exclude \
+             entries, got {count}"
+        )));
+    }
+    Ok(())
+}
+
+fn array_len(value: Option<&Value>) -> usize {
+    value.and_then(Value::as_array).map_or(0, Vec::len)
+}
+
+/// How many codings `param` spells as a CodeableConcept, in any of the forms
+/// [`codeable_concept_from_parameter`] reads.
+fn coding_count(param: &Value) -> usize {
+    let parts = param.get("part").and_then(Value::as_array);
+    let coding_parts = parts
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get("name").and_then(Value::as_str) == Some("coding"))
+        .count();
+    let in_concepts = ["valueCodeableConcept", "resource"]
+        .iter()
+        .filter_map(|key| param.get(*key))
+        .map(|concept| array_len(concept.get("coding")))
+        .sum::<usize>();
+    coding_parts + in_concepts
+}
+
+/// The parameters whose occurrences are counted, and how many a request may
+/// carry of each.
+const REPEAT_LIMITS: [(&str, usize); 2] = [
+    ("useSupplement", MAX_USE_SUPPLEMENTS),
+    ("property", MAX_PROPERTY_PARAMS),
+];
+
+fn count_named(params: &[Value], name: &str) -> usize {
+    params
+        .iter()
+        .filter(|p| p.get("name").and_then(Value::as_str) == Some(name))
+        .count()
+}
+
+/// Refuse a `validation` of a `$batch-validate-code` that repeats a parameter
+/// past the limit of one request, counting its `own` parameters and those
+/// `shared` by the batch together. The message says how many came from each.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub(crate) fn ensure_validation_repeats_within_limit(
+    own: &[Value],
+    shared: &[Value],
+) -> Result<(), HtsError> {
+    for (name, limit) in REPEAT_LIMITS {
+        let (own, shared) = (count_named(own, name), count_named(shared, name));
+        let count = own + shared;
+        if count > limit {
+            return Err(HtsError::TooCostly(format!(
+                "A request may carry at most {limit} '{name}' parameters, got {count} \
+                 ({shared} shared by the batch and {own} of this validation)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_repeats(params: &[Value]) -> Result<(), HtsError> {
+    for (name, limit) in REPEAT_LIMITS {
+        let count = count_named(params, name);
+        if count > limit {
+            return Err(HtsError::TooCostly(format!(
+                "A request may carry at most {limit} '{name}' parameters, got {count}"
+            )));
+        }
+    }
+    match params.iter().map(coding_count).max() {
+        Some(count) if count > MAX_CODEABLE_CONCEPT_CODINGS => Err(HtsError::TooCostly(format!(
+            "A CodeableConcept may carry at most {MAX_CODEABLE_CONCEPT_CODINGS} codings, \
+             got {count}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 fn check_scalar_params(params: &[Value], allow_vcl_url: bool) -> Result<(), HtsError> {
@@ -140,7 +312,7 @@ fn check_scalar_params(params: &[Value], allow_vcl_url: bool) -> Result<(), HtsE
             )));
         }
     }
-    Ok(())
+    check_repeats(params)
 }
 
 /// For a `url` parameter whose value is a VCL implicit value set URL: the
@@ -374,6 +546,21 @@ pub fn extract_coding_full(
     })
 }
 
+/// The Coding of the `coding` parameter (or its IG Publisher alias
+/// `valueCoding`) as the client sent it, whatever it lacks: a Coding with no
+/// `system` or no `code` is still a Coding that was supplied.
+pub fn find_coding_param(params: &[Value]) -> Option<Value> {
+    ["coding", "valueCoding"].into_iter().find_map(|name| {
+        let param = params
+            .iter()
+            .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(name))?;
+        if let Some(coding) = param.get("valueCoding").filter(|v| v.is_object()) {
+            return Some(coding.clone());
+        }
+        coding_value_from_parameter(param)
+    })
+}
+
 /// Resolve a Coding payload from a single Parameters entry.
 ///
 /// Accepts `valueCoding`, a nested `part` array (IG Publisher / Java HAPI
@@ -509,6 +696,109 @@ pub fn ensure_fan_out_within_limit(items: usize, shared_bytes: usize) -> Result<
         )));
     }
     Ok(())
+}
+
+/// Refuse a `$validate-code` parameter list with a `codeableConcept` of more
+/// than [`MAX_CODEABLE_CONCEPT_CODINGS`] codings.
+///
+/// Reads the parameters in place and copies nothing, so it can run before
+/// anything else looks at the request. Every spelling of the parameter that
+/// `find_codeable_concept_param` accepts is counted.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub fn ensure_codeable_concept_within_limit(params: &[Value]) -> Result<(), HtsError> {
+    for param in params {
+        let name = param.get("name").and_then(Value::as_str);
+        if !matches!(name, Some("codeableConcept" | "valueCodeableConcept")) {
+            continue;
+        }
+        let codings = codeable_concept_coding_count(param);
+        if codings > MAX_CODEABLE_CONCEPT_CODINGS {
+            return Err(HtsError::TooCostly(format!(
+                "The CodeableConcept has {codings} codings, which exceeds the maximum of \
+                 {MAX_CODEABLE_CONCEPT_CODINGS} for one $validate-code; split the request"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Most codings the CodeableConcepts of one request may carry between them:
+/// over all the `validation` entries of a `$batch-validate-code`, or all the
+/// `$validate-code` entries of a batch Bundle.
+///
+/// [`MAX_CODEABLE_CONCEPT_CODINGS`] bounds one CodeableConcept; this bounds a
+/// request that spreads its codings over many entries. It leaves room for
+/// 1,000 entries of five codings each, or 50 CodeableConcepts of the most
+/// codings one may carry. Entries that carry a `code` or a `coding` do not
+/// count: each is answered in about the size it was asked in.
+pub const MAX_REQUEST_CODEABLE_CONCEPT_CODINGS: usize = 5_000;
+
+/// The codings of the CodeableConcepts in `params`, counted in place.
+pub fn codeable_concept_codings_in(params: &[Value]) -> usize {
+    params
+        .iter()
+        .filter(|param| {
+            matches!(
+                param.get("name").and_then(Value::as_str),
+                Some("codeableConcept" | "valueCodeableConcept")
+            )
+        })
+        .map(codeable_concept_coding_count)
+        .sum()
+}
+
+/// Refuse a request whose entries carry more than
+/// [`MAX_REQUEST_CODEABLE_CONCEPT_CODINGS`] codings in CodeableConcepts.
+/// `entries` yields the parameters of each entry; nothing is copied. Call it
+/// before the first entry is processed.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub fn ensure_request_codings_within_limit<'a>(
+    entries: impl IntoIterator<Item = &'a [Value]>,
+) -> Result<(), HtsError> {
+    let mut codings = 0usize;
+    for entry in entries {
+        codings = codings.saturating_add(codeable_concept_codings_in(entry));
+        if codings > MAX_REQUEST_CODEABLE_CONCEPT_CODINGS {
+            return Err(HtsError::TooCostly(format!(
+                "The CodeableConcepts of the request carry more than \
+                 {MAX_REQUEST_CODEABLE_CONCEPT_CODINGS} codings between them, the maximum for \
+                 one request; split the request"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// How many codings the CodeableConcept of `param` carries, without copying
+/// it: `valueCodeableConcept`, a `resource` of type CodeableConcept, or
+/// `part`s named `coding`.
+fn codeable_concept_coding_count(param: &Value) -> usize {
+    let in_concept = |cc: &Value| match cc.get("coding") {
+        Some(Value::Array(codings)) => codings.len(),
+        Some(Value::Object(_)) => 1,
+        _ => 0,
+    };
+    if let Some(cc) = param.get("valueCodeableConcept") {
+        return in_concept(cc);
+    }
+    if let Some(cc) = param.get("resource") {
+        return in_concept(cc);
+    }
+    param
+        .get("part")
+        .and_then(Value::as_array)
+        .map_or(0, |parts| {
+            parts
+                .iter()
+                .filter(|part| part.get("name").and_then(Value::as_str) == Some("coding"))
+                .count()
+        })
 }
 
 /// JSON length of the parameters every item reads again. Resources and the
@@ -670,6 +960,101 @@ pub(super) fn parse_stored_coding(raw_value: &str) -> Result<Value, HtsError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn too_costly(result: Result<(), HtsError>) -> bool {
+        matches!(result, Err(HtsError::TooCostly(_)))
+    }
+
+    #[test]
+    fn a_codeable_concept_is_bounded_in_every_form() {
+        let coding = json!({"system": "http://s", "code": "a"});
+        for (n, refused) in [
+            (MAX_CODEABLE_CONCEPT_CODINGS, false),
+            (MAX_CODEABLE_CONCEPT_CODINGS + 1, true),
+        ] {
+            let codings = vec![coding.clone(); n];
+            let part = json!({"name": "coding", "valueCoding": coding});
+            for param in [
+                json!({"name": "codeableConcept", "valueCodeableConcept": {"coding": codings}}),
+                json!({"name": "codeableConcept",
+                       "resource": {"resourceType": "CodeableConcept", "coding": codings}}),
+                json!({"name": "codeableConcept", "part": vec![part; n]}),
+            ] {
+                let params = [param];
+                let read = extract_codeable_concept(&params, "codeableConcept").unwrap();
+                assert_eq!(read.len(), n, "the form is one the operations read");
+                for check in [
+                    ensure_scalar_params_within_limit,
+                    ensure_value_set_scalar_params_within_limit,
+                ] {
+                    assert_eq!(too_costly(check(&params)), refused, "{n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_parameters_are_bounded() {
+        for (name, limit) in [
+            ("useSupplement", MAX_USE_SUPPLEMENTS),
+            ("property", MAX_PROPERTY_PARAMS),
+        ] {
+            let param = json!({"name": name, "valueString": "x"});
+            let mut params = vec![param.clone(); limit];
+            assert!(ensure_scalar_params_within_limit(&params).is_ok(), "{name}");
+            params.push(param);
+            assert!(
+                too_costly(ensure_scalar_params_within_limit(&params)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_repeats_of_a_validation_count_with_the_shared_ones() {
+        for (name, limit) in REPEAT_LIMITS {
+            let params = |n| vec![json!({"name": name, "valueString": "x"}); n];
+            let check =
+                |own, shared| ensure_validation_repeats_within_limit(&params(own), &params(shared));
+            assert!(check(limit - 20, 20).is_ok(), "{name}");
+            let Err(HtsError::TooCostly(message)) = check(limit - 19, 20) else {
+                panic!("{name} is not refused");
+            };
+            let counts = format!(
+                "at most {limit} '{name}' parameters, got {} (20 shared by the batch and {} of \
+                 this validation)",
+                limit + 1,
+                limit - 19
+            );
+            assert!(message.contains(&counts), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_inline_compose_is_bounded() {
+        let value_set = |include: usize, exclude: usize, contained: usize, refs: usize| {
+            let compose = |include: usize, exclude: usize| {
+                json!({
+                    "include": vec![json!({"system": "http://s"}); include],
+                    "exclude": vec![json!({"valueSet": vec!["http://v"; refs]}); exclude]
+                })
+            };
+            json!([{"name": "valueSet", "resource": {
+                "resourceType": "ValueSet",
+                "compose": compose(include, exclude),
+                "contained": [{"resourceType": "ValueSet", "compose": compose(contained, 0)}]
+            }}])
+        };
+        let refused = |params: Value| {
+            too_costly(ensure_value_set_scalar_params_within_limit(
+                params.as_array().unwrap(),
+            ))
+        };
+        let refs = MAX_COMPOSE_VALUE_SET_REFS;
+        assert!(!refused(value_set(MAX_COMPOSE_ENTRIES - 2, 1, 1, refs)));
+        assert!(refused(value_set(MAX_COMPOSE_ENTRIES - 1, 1, 1, refs)));
+        assert!(refused(value_set(1, 1, 0, refs + 1)));
+    }
 
     #[test]
     fn split_versioned_canonical_moves_the_version_out() {

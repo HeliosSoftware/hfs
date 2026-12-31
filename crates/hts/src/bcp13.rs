@@ -248,6 +248,7 @@ mod tests {
             input_form: None,
             lenient_display_validation: None,
             default_value_set_versions: Default::default(),
+            use_supplements: Vec::new(),
         }
     }
 

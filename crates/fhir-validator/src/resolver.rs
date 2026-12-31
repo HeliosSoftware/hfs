@@ -15,7 +15,9 @@ use std::sync::Arc;
 /// `url|version` when an IG is published with `pin-all` (the tools IG
 /// recommends it; the default is `pin-none`). The registry indexes the core
 /// packs under the unversioned canonical, so lookup accepts both. An exact
-/// key still wins. A `#fragment` with no `|` is left intact; a fragment after
+/// key still wins. Lookup does not compare versions: the schema loaded under
+/// the URL is returned, and the walk reports a pinned version that differs
+/// from [`FhirSchema::version`](crate::FhirSchema::version). A `#fragment` with no `|` is left intact; a fragment after
 /// the version is dropped with it, because the registry keys schemas rather
 /// than elements.
 pub fn strip_canonical_version(reference: &str) -> &str {

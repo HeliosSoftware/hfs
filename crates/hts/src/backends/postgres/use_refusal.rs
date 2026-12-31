@@ -247,8 +247,18 @@ async fn assess(client: &Client, table: &str) -> Result<(), HtsError> {
     }
 }
 
+/// The supplements that have the URL of the code system they supplement
+/// ([`crate::modifiers::RefusalKind::SupplementUrl`]), marked by an empty
+/// fourth column.
+const SUPPLEMENT_URL_ROWS: &str =
+    "SELECT 'CodeSystem'::text, url, version, ''::text FROM code_systems
+      WHERE content = 'supplement'
+        AND (resource_json->>'supplements' = url
+             OR starts_with(resource_json->>'supplements', url || '|'))";
+
 /// Reads the refused resources: one statement over the three partial
-/// indexes `idx_<table>_use_refusal`, which hold nothing else.
+/// indexes `idx_<table>_use_refusal`, which hold nothing else, and the
+/// supplements of `code_systems`.
 pub(crate) async fn load(client: &Client) -> Result<RefusedIndex, HtsError> {
     let mut index = RefusedIndex::default();
     let sql = TABLES
@@ -259,19 +269,25 @@ pub(crate) async fn load(client: &Client) -> Result<RefusedIndex, HtsError> {
                   WHERE use_refusal IS NOT NULL AND use_refusal <> ''"
             )
         })
+        .chain(std::iter::once(SUPPLEMENT_URL_ROWS.to_string()))
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
     for row in client.query(&sql, &[]).await.map_err(storage_error)? {
         let column: String = row.get(3);
-        let Some(refusal) = Refusal::from_column(&column) else {
+        let url: String = row.get(1);
+        let version: Option<String> = row.get(2);
+        let refusal = if column.is_empty() {
+            Refusal::supplement_url(&url, version.as_deref())
+        } else if let Some(refusal) = Refusal::from_column(&column) {
+            refusal
+        } else {
             continue;
         };
-        let url: String = row.get(1);
         index.add(
             &url,
             RefusedResource {
                 resource_type: row.get(0),
-                version: row.get(2),
+                version,
                 refusal: Arc::new(refusal),
             },
         );

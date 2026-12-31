@@ -70,7 +70,7 @@ impl ReadBudget {
                 self.left.set(left);
                 Ok(())
             }
-            None => Err(HtsError::TooCostly(format!(
+            None => Err(HtsError::ExpansionTooCostly(format!(
                 "the ECL expression reads more than the maximum of {} concepts over all its \
                  terms",
                 self.limit
@@ -87,7 +87,7 @@ impl ReadBudget {
 ///
 /// # Errors
 ///
-/// `HtsError::TooCostly` when the terms read more than
+/// `HtsError::ExpansionTooCostly` when the terms read more than
 /// [`MAX_ECL_CONCEPTS_READ`] concepts in total.
 pub fn evaluate(
     conn: &Connection,
@@ -326,6 +326,10 @@ fn fetch_descendants(
                 display,
             });
         }
+    } else {
+        // Reached again only through a cycle: a concept is not one of its
+        // own strict descendants, as the closure-table reads have it.
+        map.remove(root_code);
     }
 
     Ok(map)
@@ -362,6 +366,9 @@ fn fetch_ancestors(
                     display,
                 });
         }
+    } else {
+        // Reached again only through a cycle, see `fetch_descendants`.
+        map.remove(start_code);
     }
 
     Ok(map)
@@ -760,14 +767,17 @@ mod tests {
                 rusqlite::params![sys_id],
             )
             .unwrap();
+        // 104 is on the cycle, so the walk comes back to it; `<` and `>`
+        // leave the focus concept out all the same, as they are defined to.
         assert_eq!(
             eval(&backend, &sys_id, "< 104"),
-            vec!["100", "101", "102", "103", "104", "105"]
+            vec!["100", "101", "102", "103", "105"]
         );
         assert_eq!(
-            eval(&backend, &sys_id, "> 104"),
-            vec!["000", "100", "104", "105"]
+            eval(&backend, &sys_id, "<< 104"),
+            vec!["100", "101", "102", "103", "104", "105"]
         );
+        assert_eq!(eval(&backend, &sys_id, "> 104"), vec!["000", "100", "105"]);
     }
 
     #[test]
@@ -825,7 +835,12 @@ mod tests {
             ("(* OR *) AND (* OR *)", 27),
         ] {
             let err = eval_within(ecl, budget).unwrap_err();
-            assert!(matches!(err, HtsError::TooCostly(_)), "{ecl}: {err}");
+            assert!(
+                matches!(err, HtsError::ExpansionTooCostly(_)),
+                "{ecl}: {err}"
+            );
+            let outcome = serde_json::to_string(&err.to_outcome()).unwrap();
+            assert!(outcome.contains("VALUESET_TOO_COSTLY"), "{ecl}: {outcome}");
             assert!(
                 err.to_string()
                     .contains(&format!("more than the maximum of {budget} concepts")),
