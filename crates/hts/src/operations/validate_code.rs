@@ -5946,10 +5946,14 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             // Take any display-mismatch issues (tx_code = "invalid-display")
             // and append a warning-severity copy. The membership-miss
             // demotes severity from error to warning.
+            let reserved = in_reserved_code_space(state, &ctx, sys, &in_code).await;
             for iss in cs_resp.issues {
                 if iss.tx_code == "invalid-code" {
-                    // The code system does not have the code.
-                    issues.push(iss);
+                    // The code system does not have the code, unless the
+                    // code is in a code space it reserves.
+                    if !reserved {
+                        issues.push(iss);
+                    }
                 } else if iss.tx_code == "invalid-display" && iss.severity == "error" {
                     issues.push(ValidationIssue {
                         severity: "warning".into(),
@@ -6084,6 +6088,21 @@ async fn fragment_filter_may_select<B: TerminologyBackend>(
     Some(described.join(" and "))
 }
 
+/// Whether `code` is in a code space that `system` reserves: a code of the
+/// code system although it does not define it (#4138). A failure to read the
+/// code spaces counts as no.
+async fn in_reserved_code_space<B: TerminologyBackend>(
+    state: &AppState<B>,
+    ctx: &TenantContext,
+    system: &str,
+    code: &str,
+) -> bool {
+    matches!(
+        super::reserved_code_space::resolve(state.backend(), ctx, system, None, code, &[]).await,
+        Ok(Some(_))
+    )
+}
+
 /// The answer of `ValueSet/$validate-code` against an inline value set,
 /// named `vs_label` in messages, when no coding of the CodeableConcept `cc`
 /// is in it: the `TX_GENERAL_CC_ERROR_MESSAGE` error, then for each coding
@@ -6125,8 +6144,10 @@ async fn inline_codeable_concept_miss<B: TerminologyBackend>(
             default_value_set_versions: HashMap::new(),
             use_supplements: Vec::new(),
         };
-        // A failure to answer is not a finding about the code.
+        // A failure to answer is not a finding about the code, and a code in
+        // a code space the code system reserves is one of its codes.
         if let Ok(answer) = CodeSystemOperations::validate_code(state.backend(), ctx, request).await
+            && !in_reserved_code_space(state, ctx, system, code).await
         {
             issues.extend(
                 answer
