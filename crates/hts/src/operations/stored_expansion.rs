@@ -288,6 +288,27 @@ fn flatten(entries: Vec<Value>, out: &mut Vec<Value>) {
     }
 }
 
+/// The entries in document order, the hierarchy between codes kept: an
+/// entry without a `code` is left out, and the entries it groups take its
+/// place.
+fn ungroup(entries: Vec<Value>, out: &mut Vec<Value>) {
+    for mut entry in entries {
+        let children = entry.as_object_mut().and_then(|obj| obj.remove("contains"));
+        let mut kept = Vec::new();
+        if let Some(Value::Array(children)) = children {
+            ungroup(children, &mut kept);
+        }
+        if entry.get("code").is_some() {
+            if !kept.is_empty() {
+                entry["contains"] = Value::Array(kept);
+            }
+            out.push(entry);
+        } else {
+            out.extend(kept);
+        }
+    }
+}
+
 /// The `code` of the R4 extension form of a property declaration or value.
 fn inner_code(extension: &Value) -> Option<&str> {
     extension
@@ -1262,6 +1283,13 @@ impl Plan {
             let mut flat = Vec::new();
             flatten(entries, &mut flat);
             entries = flat;
+        } else {
+            // The hierarchy is that of the codes: an entry with no code only
+            // groups the codes under it, and is not in the answer
+            // (`stored-expansion/stored-expansion-group-expand`).
+            let mut ungrouped = Vec::new();
+            ungroup(entries, &mut ungrouped);
+            entries = ungrouped;
         }
         if paged {
             let offset = asked.offset.unwrap_or(0) as usize;
@@ -1411,14 +1439,25 @@ pub(crate) fn supplied_code_system<'a>(
     system: &str,
     version: Option<&str>,
 ) -> Option<&'a Value> {
-    tx_resources.iter().find(|resource| {
+    let mut candidates = tx_resources.iter().filter(|resource| {
         resource.get("resourceType").and_then(Value::as_str) == Some("CodeSystem")
             && resource.get("content").and_then(Value::as_str) != Some("supplement")
             && resource.get("url").and_then(Value::as_str) == Some(system)
-            && version.is_none_or(|version| {
-                resource.get("version").and_then(Value::as_str) == Some(version)
-            })
-    })
+    });
+    fn version_of(resource: &Value) -> Option<&str> {
+        resource.get("version").and_then(Value::as_str)
+    }
+    match version {
+        Some(version) => candidates.find(|resource| version_of(resource) == Some(version)),
+        // Without a version, the highest one the request supplies, and the
+        // first on a tie, as for a supplied ValueSet
+        // (`tx_resources::tx_value_set_in_params`).
+        None => candidates.reduce(|best, resource| {
+            let higher =
+                version_of(resource).is_some_and(|v| v > version_of(best).unwrap_or_default());
+            if higher { resource } else { best }
+        }),
+    }
 }
 
 /// The display `code_system` gives `code`, wherever in its hierarchy.
@@ -1581,6 +1620,28 @@ mod tests {
         assert_eq!(out["expansion"]["parameter"], used());
         assert_eq!(out["url"], "http://example.org/vs");
         assert!(out.get("compose").is_none());
+    }
+
+    #[test]
+    fn an_entry_without_a_code_is_left_out_and_its_codes_take_its_place() {
+        let vs = value_set(json!({
+            "total": 3,
+            "parameter": used(),
+            "contains": [
+                {"display": "Group", "contains": [
+                    {"system": CS, "version": "1.0.0", "code": "a", "display": "Alpha"},
+                    {"system": CS, "version": "1.0.0", "code": "b", "display": "Beta",
+                     "contains": [
+                        {"display": "Inner group", "contains": [
+                            {"system": CS, "version": "1.0.0", "code": "b1", "display": "Beta one"}
+                        ]}
+                     ]}
+                ]},
+            ],
+        }));
+        let out = run(&vs, json!([])).unwrap();
+        assert_eq!(codes(&out["expansion"]["contains"]), ["a", "b", ">b1"]);
+        assert_eq!(out["expansion"]["total"], 3);
     }
 
     #[test]
