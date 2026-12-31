@@ -1042,7 +1042,7 @@ fn check_extension_context(ctx: &mut WalkCtx<'_>, items: &[Value]) {
 /// `null` gaps allowed) validates against the resolver's `Element` schema
 /// together with every layer's [`FhirSchema::element_part`] for `foo`.
 ///
-/// `has_value` says whether `foo` itself is in the data. When it is not, the
+/// `parent` is the object holding both keys. When it has no `foo`, the
 /// sidecar is the whole element and an array's `min`/`max` use
 /// [`primitive_array_count`], since the value array's own cardinality check
 /// never runs. When the value is present, [`eval_element`] already counted
@@ -1129,30 +1129,24 @@ fn handle_sidecar(
 
     match value {
         Value::Array(items) => {
-            // Walk the value array's length so a short or null-padded sidecar
-            // still reports each item that is missing a required Element
-            // child. Extra sidecar entries past the value stay judged as they
-            // were (#4038).
+            // Walk both arrays: a value whose sidecar entry is `null` or
+            // missing lacks whatever the Element part requires (#4038). A
+            // position with neither a value nor an entry is not an element.
             let required = element_part_required_names(&base_elset);
-            let value_len = parent
+            let values = parent
                 .get(base_key)
                 .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            let n = items.len().max(value_len);
-            for index in 0..n {
-                match items.get(index) {
-                    Some(item) if !item.is_null() => {
-                        ctx.path.push_index(index);
-                        validate_node(ctx, &element_set, item);
-                        ctx.path.pop();
-                    }
-                    _ if index < value_len && !required.is_empty() => {
-                        ctx.path.push_index(index);
+                .map_or(&[][..], Vec::as_slice);
+            for index in 0..items.len().max(values.len()) {
+                ctx.path.push_index(index);
+                match items.get(index).filter(|item| !item.is_null()) {
+                    Some(item) => validate_node(ctx, &element_set, item),
+                    None if values.get(index).is_some_and(|value| !value.is_null()) => {
                         report_required_names(ctx, &required);
-                        ctx.path.pop();
                     }
-                    _ => {}
+                    None => {}
                 }
+                ctx.path.pop();
             }
         }
         Value::Null => {}

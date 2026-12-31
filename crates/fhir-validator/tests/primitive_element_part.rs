@@ -32,6 +32,16 @@ fn profile(url: &str, resource_type: &str, elements: Vec<Value>) -> Value {
     })
 }
 
+/// The snapshot element `id` of `sd`, to adjust its cardinality.
+fn element_mut<'a>(sd: &'a mut Value, id: &str) -> &'a mut Value {
+    sd["snapshot"]["element"]
+        .as_array_mut()
+        .expect("snapshot elements")
+        .iter_mut()
+        .find(|element| element["id"] == id)
+        .expect("snapshot element")
+}
+
 /// The expanded primitive `<path>`: its `id`, its `extension` sliced by url,
 /// and a `System.*`-typed `value`.
 fn expanded_primitive(path: &str, id: &str, system_type: &str) -> Vec<Value> {
@@ -102,12 +112,26 @@ fn given_profile() -> Value {
                 "fixedUri": ACCURACY }),
     ]);
     let mut sd = profile(GIVEN_PROFILE, "Patient", elements);
-    for element in sd["snapshot"]["element"].as_array_mut().unwrap() {
-        if element["id"] == json!("Patient.name.given.extension") {
-            element["min"] = json!(1);
-        }
-    }
+    element_mut(&mut sd, "Patient.name.given.extension")["min"] = json!(1);
     sd
+}
+
+/// `Observation.value[x]:valueString` expanded.
+fn string_value_profile() -> Value {
+    let mut elements = vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({ "id": "Observation.value[x]", "path": "Observation.value[x]",
+                "base": { "path": "Observation.value[x]", "max": "1" },
+                "type": [{ "code": "string" }] }),
+        json!({ "id": "Observation.value[x]:valueString", "path": "Observation.value[x]",
+                "sliceName": "valueString", "type": [{ "code": "string" }] }),
+    ];
+    elements.extend(expanded_primitive(
+        "Observation.value[x]",
+        "Observation.value[x]:valueString",
+        "String",
+    ));
+    profile(OBSERVATION_PROFILE, "Observation", elements)
 }
 
 fn accuracy_sidecar() -> Value {
@@ -145,19 +169,24 @@ fn errors(validator: &Validator, profile: &str, resource: Value) -> Vec<(ErrorKi
         .collect()
 }
 
-fn given_validator() -> Validator {
-    validator(vec![converted(&given_profile())])
-}
-
 fn patient_with_names(names: Vec<Value>) -> Value {
     json!({ "resourceType": "Patient", "name": names })
 }
 
-fn required_at(found: &[(ErrorKind, String)]) -> Vec<&str> {
-    found
+/// The errors of a patient with this one `name`, against [`given_profile`].
+fn given_errors(name: Value) -> Vec<(ErrorKind, String)> {
+    errors(
+        &validator(vec![converted(&given_profile())]),
+        GIVEN_PROFILE,
+        patient_with_names(vec![name]),
+    )
+}
+
+/// One `required` error at each of `paths`, in order.
+fn required(paths: &[&str]) -> Vec<(ErrorKind, String)> {
+    paths
         .iter()
-        .filter(|(kind, _)| *kind == ErrorKind::Required)
-        .map(|(_, path)| path.as_str())
+        .map(|path| (ErrorKind::Required, path.to_string()))
         .collect()
 }
 
@@ -222,15 +251,12 @@ fn an_expanded_primitives_extension_slices_judge_its_sidecar() {
 }
 
 /// A snapshot gives `extension` the sum of its slices' `min`. With the value
-/// present and no sidecar at all, the required extension is still missing.
+/// present and no sidecar at all, the required extension is still missing. A
+/// `null` sidecar is the same as none (#4038).
 #[test]
 fn a_required_extension_on_a_primitive_needs_its_sidecar() {
     let mut sd = birth_date_profile();
-    for element in sd["snapshot"]["element"].as_array_mut().unwrap() {
-        if element["id"] == json!("Patient.birthDate.extension") {
-            element["min"] = json!(1);
-        }
-    }
+    element_mut(&mut sd, "Patient.birthDate.extension")["min"] = json!(1);
     let schema = converted(&sd);
     let birth_date = &serde_json::to_value(&schema).unwrap()["elements"]["birthDate"];
     assert!(birth_date.get("required").is_none(), "{birth_date}");
@@ -241,499 +267,49 @@ fn a_required_extension_on_a_primitive_needs_its_sidecar() {
     );
 
     let validator = validator(vec![schema]);
-    let found = errors(
-        &validator,
-        PATIENT_PROFILE,
-        json!({ "resourceType": "Patient", "birthDate": "2000-01-01" }),
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(kind, path)| *kind == ErrorKind::Required
-                && path.ends_with("_birthDate.extension")),
-        "{found:?}"
-    );
-    assert!(
-        found.iter().all(|(kind, _)| *kind != ErrorKind::Type),
-        "{found:?}"
-    );
-
-    let found = errors(
-        &validator,
-        PATIENT_PROFILE,
-        json!({
-            "resourceType": "Patient",
-            "birthDate": "2000-01-01",
-            "_birthDate": { "extension": [{ "url": ACCURACY, "valueCode": "estimated" }] }
-        }),
-    );
-    assert!(found.is_empty(), "{found:?}");
-
-    let found = errors(
-        &validator,
-        PATIENT_PROFILE,
-        json!({
-            "resourceType": "Patient",
-            "birthDate": "2000-01-01",
-            "_birthDate": null
-        }),
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(kind, path)| *kind == ErrorKind::Required
-                && path.ends_with("_birthDate.extension")),
-        "{found:?}"
-    );
-}
-
-/// A repeating primitive's required Element child is judged per item: a
-/// `null` sidecar entry, or an index past a shorter sidecar, is missing the
-/// requirement. No sidecar at all is still reported once on `_given` (#4038).
-#[test]
-fn a_required_extension_on_a_repeating_primitive_is_checked_per_item() {
-    let schema = converted(&given_profile());
-    let given = &serde_json::to_value(&schema).unwrap()["elements"]["name"]["elements"]["given"];
-    assert_eq!(
-        given["elementPart"]["required"],
-        json!(["extension"]),
-        "{given}"
-    );
-
-    let validator = validator(vec![schema]);
-    let patient = |name: Value| json!({ "resourceType": "Patient", "name": [name] });
-
-    let found = errors(
-        &validator,
-        GIVEN_PROFILE,
-        patient(json!({ "given": ["a", "b"] })),
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(kind, path)| *kind == ErrorKind::Required && path.ends_with("_given.extension")),
-        "{found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .all(|(kind, path)| !(*kind == ErrorKind::Required && path.contains("_given.0"))),
-        "{found:?}"
-    );
-
-    let found = errors(
-        &validator,
-        GIVEN_PROFILE,
-        patient(json!({
-            "given": ["a", "b"],
-            "_given": [null, accuracy_sidecar()]
-        })),
-    );
-    assert!(
-        found.iter().any(
-            |(kind, path)| *kind == ErrorKind::Required && path.ends_with("_given.0.extension")
+    let missing = required(&["Patient._birthDate.extension"]);
+    for (patient, expected) in [
+        (
+            json!({ "resourceType": "Patient", "birthDate": "2000-01-01" }),
+            &missing,
         ),
-        "{found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .all(|(kind, path)| !(*kind == ErrorKind::Required
-                && path.ends_with("_given.1.extension"))),
-        "{found:?}"
-    );
-
-    let found = errors(
-        &validator,
-        GIVEN_PROFILE,
-        patient(json!({
-            "given": ["a", "b"],
-            "_given": [accuracy_sidecar()]
-        })),
-    );
-    assert!(
-        found.iter().any(
-            |(kind, path)| *kind == ErrorKind::Required && path.ends_with("_given.1.extension")
+        (
+            json!({ "resourceType": "Patient", "birthDate": "2000-01-01", "_birthDate": null }),
+            &missing,
         ),
-        "{found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .all(|(kind, path)| !(*kind == ErrorKind::Required
-                && path.ends_with("_given.0.extension"))),
-        "{found:?}"
-    );
-
-    let found = errors(
-        &validator,
-        GIVEN_PROFILE,
-        patient(json!({
-            "given": ["a", "b"],
-            "_given": [accuracy_sidecar(), accuracy_sidecar()]
-        })),
-    );
-    assert!(
-        found.iter().all(|(kind, _)| *kind != ErrorKind::Required),
-        "{found:?}"
-    );
-}
-
-#[test]
-fn a_null_sidecar_entry_on_every_item_is_required_at_each_index() {
-    let found = errors(
-        &given_validator(),
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a", "b"],
-            "_given": [null, null]
-        })]),
-    );
-    let required = required_at(&found);
-    assert!(
-        required.iter().any(|p| p.ends_with("_given.0.extension")),
-        "{found:?}"
-    );
-    assert!(
-        required.iter().any(|p| p.ends_with("_given.1.extension")),
-        "{found:?}"
-    );
-}
-
-#[test]
-fn a_trailing_null_sidecar_entry_is_required() {
-    let found = errors(
-        &given_validator(),
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a", "b"],
-            "_given": [accuracy_sidecar(), null]
-        })]),
-    );
-    let required = required_at(&found);
-    assert!(
-        required.iter().any(|p| p.ends_with("_given.1.extension")),
-        "{found:?}"
-    );
-    assert!(
-        required.iter().all(|p| !p.ends_with("_given.0.extension")),
-        "{found:?}"
-    );
-}
-
-/// An extra sidecar position past the value array is still walked: a present
-/// object is judged, a trailing `null` is not a value-index miss.
-#[test]
-fn an_extra_sidecar_item_past_the_value_array_is_still_judged() {
-    let validator = given_validator();
-    let found = errors(
-        &validator,
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a"],
-            "_given": [accuracy_sidecar(), { "id": "g2" }]
-        })]),
-    );
-    assert!(
-        found.iter().any(
-            |(kind, path)| *kind == ErrorKind::Required && path.ends_with("_given.1.extension")
+        (
+            json!({ "resourceType": "Patient", "birthDate": "2000-01-01",
+                    "_birthDate": accuracy_sidecar() }),
+            &vec![],
         ),
-        "{found:?}"
-    );
-    assert!(
-        required_at(&found)
-            .iter()
-            .all(|p| !p.ends_with("_given.0.extension")),
-        "{found:?}"
-    );
-
-    let found = errors(
-        &validator,
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a"],
-            "_given": [accuracy_sidecar(), null]
-        })]),
-    );
-    assert!(
-        required_at(&found).iter().all(|p| !p.contains("_given.1")),
-        "{found:?}"
-    );
-}
-
-/// A sidecar-only array (no `given` values) is not missing a required child
-/// at a value index: there is no value item. A null-only sidecar-only array
-/// is not an element at all.
-#[test]
-fn a_sidecar_only_array_does_not_invent_value_indices() {
-    let validator = given_validator();
-    let found = errors(
-        &validator,
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "_given": [accuracy_sidecar()]
-        })]),
-    );
-    assert!(required_at(&found).is_empty(), "{found:?}");
-
-    let found = errors(
-        &validator,
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "_given": [null]
-        })]),
-    );
-    assert!(
-        required_at(&found).iter().all(|p| !p.contains("_given.0")),
-        "{found:?}"
-    );
-}
-
-/// `"_given": null` on a repeating primitive is the same as an absent sidecar:
-/// reported once on `_given.extension`, not per item.
-#[test]
-fn a_null_array_sidecar_is_treated_as_absent() {
-    let found = errors(
-        &given_validator(),
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a", "b"],
-            "_given": null
-        })]),
-    );
-    let required = required_at(&found);
-    assert!(
-        required.iter().any(|p| p.ends_with("_given.extension")),
-        "{found:?}"
-    );
-    assert!(
-        required
-            .iter()
-            .all(|p| !p.contains("_given.0") && !p.contains("_given.1")),
-        "{found:?}"
-    );
+    ] {
+        let found = errors(&validator, PATIENT_PROFILE, patient.clone());
+        assert_eq!(&found, expected, "{patient}");
+    }
 }
 
 #[test]
-fn an_empty_sidecar_array_is_empty_not_a_per_item_required() {
-    let found = errors(
-        &given_validator(),
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a", "b"],
-            "_given": []
-        })]),
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(kind, path)| *kind == ErrorKind::EmptyArray && path.ends_with("_given")),
-        "{found:?}"
-    );
-    assert!(
-        required_at(&found)
-            .iter()
-            .all(|p| !p.contains("_given.0") && !p.contains("_given.1")),
-        "{found:?}"
-    );
-}
-
-#[test]
-fn an_id_only_sidecar_item_is_still_missing_the_required_extension() {
-    let found = errors(
-        &given_validator(),
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a", "b"],
-            "_given": [{ "id": "g0" }, accuracy_sidecar()]
-        })]),
-    );
-    assert!(
-        found.iter().any(
-            |(kind, path)| *kind == ErrorKind::Required && path.ends_with("_given.0.extension")
-        ),
-        "{found:?}"
-    );
-    assert!(
-        required_at(&found)
-            .iter()
-            .all(|p| !p.ends_with("_given.1.extension")),
-        "{found:?}"
-    );
-}
-
-#[test]
-fn each_name_is_judged_on_its_own_given_sidecar() {
-    let found = errors(
-        &given_validator(),
-        GIVEN_PROFILE,
-        patient_with_names(vec![
-            json!({
-                "given": ["a", "b"],
-                "_given": [null, accuracy_sidecar()]
-            }),
-            json!({
-                "given": ["c"],
-                "_given": [accuracy_sidecar()]
-            }),
-        ]),
-    );
-    let required = required_at(&found);
-    assert!(
-        required
-            .iter()
-            .any(|p| p.ends_with("name.0._given.0.extension")),
-        "{found:?}"
-    );
-    assert!(
-        required.iter().all(|p| !p.contains("name.1._given")),
-        "{found:?}"
-    );
-}
-
-#[test]
-fn a_required_id_on_a_null_sidecar_is_reported() {
+fn every_required_child_is_reported_on_a_null_sidecar() {
     let mut sd = birth_date_profile();
-    for element in sd["snapshot"]["element"].as_array_mut().unwrap() {
-        if element["id"] == json!("Patient.birthDate.id") {
-            element["min"] = json!(1);
-        }
-        if element["id"] == json!("Patient.birthDate.extension") {
-            element["min"] = json!(1);
-        }
-    }
-    let schema = converted(&sd);
-    let part = &serde_json::to_value(&schema).unwrap()["elements"]["birthDate"]["elementPart"];
-    assert_eq!(part["required"], json!(["id", "extension"]), "{part}");
+    element_mut(&mut sd, "Patient.birthDate.id")["min"] = json!(1);
+    element_mut(&mut sd, "Patient.birthDate.extension")["min"] = json!(1);
     let found = errors(
-        &validator(vec![schema]),
+        &validator(vec![converted(&sd)]),
         PATIENT_PROFILE,
-        json!({
-            "resourceType": "Patient",
-            "birthDate": "2000-01-01",
-            "_birthDate": null
-        }),
+        json!({ "resourceType": "Patient", "birthDate": "2000-01-01", "_birthDate": null }),
     );
-    let required = required_at(&found);
-    assert!(
-        required.iter().any(|p| p.ends_with("_birthDate.id")),
-        "{found:?}"
-    );
-    assert!(
-        required.iter().any(|p| p.ends_with("_birthDate.extension")),
-        "{found:?}"
-    );
-}
-
-#[test]
-fn two_required_element_part_children_are_checked_per_item() {
-    let mut sd = given_profile();
-    for element in sd["snapshot"]["element"].as_array_mut().unwrap() {
-        if element["id"] == json!("Patient.name.given.id") {
-            element["min"] = json!(1);
-        }
-    }
-    let schema = converted(&sd);
-    let part = &serde_json::to_value(&schema).unwrap()["elements"]["name"]["elements"]["given"]["elementPart"];
-    assert_eq!(part["required"], json!(["id", "extension"]), "{part}");
-    let found = errors(
-        &validator(vec![schema]),
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a", "b"],
-            "_given": [null, accuracy_sidecar()]
-        })]),
-    );
-    let required = required_at(&found);
-    assert!(
-        required.iter().any(|p| p.ends_with("_given.0.id")),
-        "{found:?}"
-    );
-    assert!(
-        required.iter().any(|p| p.ends_with("_given.0.extension")),
-        "{found:?}"
-    );
-    assert!(
-        required.iter().any(|p| p.ends_with("_given.1.id")),
-        "{found:?}"
-    );
-    assert!(
-        required.iter().all(|p| !p.ends_with("_given.1.extension")),
-        "{found:?}"
-    );
-}
-
-#[test]
-fn an_extra_valid_sidecar_item_past_the_value_array_is_not_required() {
-    let found = errors(
-        &given_validator(),
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a"],
-            "_given": [accuracy_sidecar(), accuracy_sidecar()]
-        })]),
-    );
-    assert!(required_at(&found).is_empty(), "{found:?}");
-}
-
-/// A repeating primitive whose sidecar is an object (not an array) is
-/// `NotArray`; the object is still judged as one Element, not per value item.
-#[test]
-fn an_object_sidecar_on_a_repeating_primitive_is_not_array() {
-    let found = errors(
-        &given_validator(),
-        GIVEN_PROFILE,
-        patient_with_names(vec![json!({
-            "given": ["a", "b"],
-            "_given": { "id": "g" }
-        })]),
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(kind, path)| *kind == ErrorKind::NotArray && path.ends_with("_given")),
-        "{found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(kind, path)| *kind == ErrorKind::Required && path.ends_with("_given.extension")),
-        "{found:?}"
-    );
-    assert!(
-        required_at(&found)
-            .iter()
-            .all(|p| !p.contains("_given.0") && !p.contains("_given.1")),
-        "{found:?}"
+    assert_eq!(
+        found,
+        required(&["Patient._birthDate.id", "Patient._birthDate.extension"])
     );
 }
 
 #[test]
 fn a_null_sidecar_on_an_expanded_choice_branch_is_required() {
-    let mut elements = vec![
-        json!({ "id": "Observation", "path": "Observation" }),
-        json!({ "id": "Observation.value[x]", "path": "Observation.value[x]",
-                "base": { "path": "Observation.value[x]", "max": "1" },
-                "type": [{ "code": "string" }] }),
-        json!({ "id": "Observation.value[x]:valueString", "path": "Observation.value[x]",
-                "sliceName": "valueString", "type": [{ "code": "string" }] }),
-    ];
-    elements.extend(expanded_primitive(
-        "Observation.value[x]",
-        "Observation.value[x]:valueString",
-        "String",
-    ));
-    let mut sd = profile(OBSERVATION_PROFILE, "Observation", elements);
-    for element in sd["snapshot"]["element"].as_array_mut().unwrap() {
-        if element["id"] == json!("Observation.value[x]:valueString.extension") {
-            element["min"] = json!(1);
-        }
-    }
-    let schema = converted(&sd);
-    let part = &serde_json::to_value(&schema).unwrap()["elements"]["valueString"]["elementPart"];
-    assert_eq!(part["required"], json!(["extension"]), "{part}");
+    let mut sd = string_value_profile();
+    element_mut(&mut sd, "Observation.value[x]:valueString.extension")["min"] = json!(1);
     let found = errors(
-        &validator(vec![schema]),
+        &validator(vec![converted(&sd)]),
         OBSERVATION_PROFILE,
         json!({
             "resourceType": "Observation",
@@ -743,12 +319,167 @@ fn a_null_sidecar_on_an_expanded_choice_branch_is_required() {
             "_valueString": null
         }),
     );
-    assert!(
-        found
-            .iter()
-            .any(|(kind, path)| *kind == ErrorKind::Required
-                && path.ends_with("_valueString.extension")),
-        "{found:?}"
+    assert_eq!(found, required(&["Observation._valueString.extension"]));
+}
+
+/// A repeating primitive's required Element child is judged per item (#4038):
+/// a value whose sidecar entry is `null`, or that lies past a shorter sidecar,
+/// is missing it. With no sidecar at all it is reported once, on `_given`.
+#[test]
+fn a_required_extension_on_a_repeating_primitive_is_checked_per_item() {
+    let schema = serde_json::to_value(converted(&given_profile())).unwrap();
+    let given = &schema["elements"]["name"]["elements"]["given"];
+    assert_eq!(
+        given["elementPart"]["required"],
+        json!(["extension"]),
+        "{given}"
+    );
+
+    let accuracy = accuracy_sidecar;
+    let none = "Patient.name.0._given.extension";
+    let first = "Patient.name.0._given.0.extension";
+    let second = "Patient.name.0._given.1.extension";
+    for (name, missing) in [
+        (json!({ "given": ["a", "b"] }), vec![none]),
+        (
+            json!({ "given": ["a", "b"], "_given": [accuracy(), accuracy()] }),
+            vec![],
+        ),
+        (
+            json!({ "given": ["a", "b"], "_given": [null, accuracy()] }),
+            vec![first],
+        ),
+        (
+            json!({ "given": ["a", "b"], "_given": [accuracy(), null] }),
+            vec![second],
+        ),
+        (
+            json!({ "given": ["a", "b"], "_given": [accuracy()] }),
+            vec![second],
+        ),
+        (
+            json!({ "given": ["a", "b"], "_given": [null, null] }),
+            vec![first, second],
+        ),
+        // An entry that is there but lacks the extension.
+        (
+            json!({ "given": ["a", "b"], "_given": [{ "id": "g0" }, accuracy()] }),
+            vec![first],
+        ),
+    ] {
+        assert_eq!(given_errors(name.clone()), required(&missing), "{name}");
+    }
+}
+
+/// A position with neither a value nor a sidecar entry is not an element, so
+/// it is not missing a required child. The other positions are still judged.
+#[test]
+fn a_position_null_in_both_arrays_is_not_missing_a_required_child() {
+    for (name, missing) in [
+        (
+            json!({ "given": [null, "b"], "_given": [null, accuracy_sidecar()] }),
+            vec![],
+        ),
+        (
+            json!({ "given": ["a", null], "_given": [accuracy_sidecar()] }),
+            vec![],
+        ),
+        (
+            json!({ "given": [null, "b"], "_given": [null, null] }),
+            vec!["Patient.name.0._given.1.extension"],
+        ),
+    ] {
+        assert_eq!(given_errors(name.clone()), required(&missing), "{name}");
+    }
+}
+
+/// A sidecar entry without a value is an element of its own and is judged; a
+/// `null` there is nothing.
+#[test]
+fn a_sidecar_entry_without_a_value_is_judged_only_when_present() {
+    let accuracy = accuracy_sidecar;
+    for (name, missing) in [
+        (
+            json!({ "given": ["a"], "_given": [accuracy(), accuracy()] }),
+            vec![],
+        ),
+        (
+            json!({ "given": ["a"], "_given": [accuracy(), { "id": "g1" }] }),
+            vec!["Patient.name.0._given.1.extension"],
+        ),
+        (
+            json!({ "given": ["a"], "_given": [accuracy(), null] }),
+            vec![],
+        ),
+        (json!({ "_given": [accuracy()] }), vec![]),
+        (json!({ "_given": [null] }), vec![]),
+    ] {
+        assert_eq!(given_errors(name.clone()), required(&missing), "{name}");
+    }
+}
+
+/// A sidecar that is not an array of entries is reported for its shape and is
+/// not judged per item.
+#[test]
+fn a_misshapen_sidecar_on_a_repeating_primitive_is_not_judged_per_item() {
+    let sidecar = "Patient.name.0._given".to_string();
+    let extension = "Patient.name.0._given.extension".to_string();
+    for (name, expected) in [
+        (
+            json!({ "given": ["a", "b"], "_given": null }),
+            vec![
+                (ErrorKind::Required, extension.clone()),
+                (ErrorKind::NotArray, sidecar.clone()),
+            ],
+        ),
+        (
+            json!({ "given": ["a", "b"], "_given": { "id": "g" } }),
+            vec![
+                (ErrorKind::NotArray, sidecar.clone()),
+                (ErrorKind::Required, extension),
+            ],
+        ),
+        (
+            json!({ "given": ["a", "b"], "_given": [] }),
+            vec![(ErrorKind::EmptyArray, sidecar)],
+        ),
+    ] {
+        assert_eq!(given_errors(name.clone()), expected, "{name}");
+    }
+}
+
+#[test]
+fn each_name_is_judged_on_its_own_given_sidecar() {
+    let found = errors(
+        &validator(vec![converted(&given_profile())]),
+        GIVEN_PROFILE,
+        patient_with_names(vec![
+            json!({ "given": ["a", "b"], "_given": [null, accuracy_sidecar()] }),
+            json!({ "given": ["c"], "_given": [accuracy_sidecar()] }),
+        ]),
+    );
+    assert_eq!(found, required(&["Patient.name.0._given.0.extension"]));
+}
+
+#[test]
+fn every_required_child_is_checked_per_item() {
+    let mut sd = given_profile();
+    element_mut(&mut sd, "Patient.name.given.id")["min"] = json!(1);
+    let found = errors(
+        &validator(vec![converted(&sd)]),
+        GIVEN_PROFILE,
+        patient_with_names(vec![json!({
+            "given": ["a", "b"],
+            "_given": [null, accuracy_sidecar()]
+        })]),
+    );
+    assert_eq!(
+        found,
+        required(&[
+            "Patient.name.0._given.0.id",
+            "Patient.name.0._given.0.extension",
+            "Patient.name.0._given.1.id",
+        ])
     );
 }
 
@@ -758,19 +489,11 @@ fn a_null_sidecar_on_an_expanded_choice_branch_is_required() {
 #[test]
 fn every_layers_element_part_judges_the_sidecar() {
     let mut base = birth_date_profile();
-    for element in base["snapshot"]["element"].as_array_mut().unwrap() {
-        if element["id"] == json!("Patient.birthDate.id") {
-            element["max"] = json!("0");
-        }
-    }
+    element_mut(&mut base, "Patient.birthDate.id")["max"] = json!("0");
     let mut derived = birth_date_profile();
     derived["url"] = json!(DERIVED_PROFILE);
     derived["baseDefinition"] = json!(PATIENT_PROFILE);
-    for element in derived["snapshot"]["element"].as_array_mut().unwrap() {
-        if element["id"] == json!("Patient.birthDate.extension") {
-            element["min"] = json!(1);
-        }
-    }
+    element_mut(&mut derived, "Patient.birthDate.extension")["min"] = json!(1);
     let validator = validator(vec![converted(&base), converted(&derived)]);
     let found = errors(
         &validator,
@@ -855,20 +578,7 @@ fn extension_sugar_on_an_expanded_primitive_judges_its_sidecar() {
 /// the SDC render profile writes for `answerOption.valueCoding.display`).
 #[test]
 fn an_expanded_choice_branch_primitive_is_not_an_object() {
-    let mut elements = vec![
-        json!({ "id": "Observation", "path": "Observation" }),
-        json!({ "id": "Observation.value[x]", "path": "Observation.value[x]",
-                "base": { "path": "Observation.value[x]", "max": "1" },
-                "type": [{ "code": "string" }] }),
-        json!({ "id": "Observation.value[x]:valueString", "path": "Observation.value[x]",
-                "sliceName": "valueString", "type": [{ "code": "string" }] }),
-    ];
-    elements.extend(expanded_primitive(
-        "Observation.value[x]",
-        "Observation.value[x]:valueString",
-        "String",
-    ));
-    let profile_schema = converted(&profile(OBSERVATION_PROFILE, "Observation", elements));
+    let profile_schema = converted(&string_value_profile());
     let schema = serde_json::to_value(&profile_schema).unwrap();
     let branch = &schema["elements"]["valueString"];
     assert!(branch.get("elements").is_none(), "{branch}");
