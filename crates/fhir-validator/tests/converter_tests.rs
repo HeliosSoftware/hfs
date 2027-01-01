@@ -322,6 +322,114 @@ fn ignores_a_malformed_max_length() {
     }
 }
 
+/// A calendar Duration (`a` / `mo`) on a date / dateTime / instant cannot be
+/// evaluated; conversion warns rather than failing silently (#3927).
+#[test]
+fn a_calendar_duration_bound_on_a_date_warns_that_it_is_not_checked() {
+    let duration = json!({
+        "value": 1,
+        "unit": "year",
+        "system": "http://unitsofmeasure.org",
+        "code": "a"
+    });
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/RelativeBound",
+        "name": "RelativeBound",
+        "kind": "resource",
+        "derivation": "specialization",
+        "type": "RelativeBound",
+        "snapshot": { "element": [
+            { "path": "RelativeBound", "min": 0, "max": "*" },
+            {
+                "path": "RelativeBound.birthDate",
+                "min": 0, "max": "1",
+                "type": [{ "code": "date" }],
+                "minValueQuantity": duration.clone()
+            },
+            {
+                "path": "RelativeBound.deceasedDateTime",
+                "min": 0, "max": "1",
+                "type": [{ "code": "dateTime" }],
+                "maxValueQuantity": duration.clone()
+            }
+        ]}
+    });
+    let conversion = convert(&sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    assert_eq!(value["elements"]["birthDate"]["minValue"], duration);
+    assert_eq!(value["elements"]["deceasedDateTime"]["maxValue"], duration);
+    assert_eq!(
+        conversion.warnings,
+        [
+            "RelativeBound.birthDate: minValueQuantity is a Duration relative to the current time and is not checked",
+            "RelativeBound.deceasedDateTime: maxValueQuantity is a Duration relative to the current time and is not checked",
+        ]
+    );
+}
+
+/// A definite UCUM Duration (`d`, `h`, …) is evaluated at validation time;
+/// conversion does not warn.
+#[test]
+fn a_definite_duration_bound_on_a_date_does_not_warn() {
+    let duration = json!({
+        "value": 1,
+        "unit": "day",
+        "system": "http://unitsofmeasure.org",
+        "code": "d"
+    });
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/RelativeBound",
+        "name": "RelativeBound",
+        "kind": "resource",
+        "derivation": "specialization",
+        "type": "RelativeBound",
+        "snapshot": { "element": [
+            { "path": "RelativeBound", "min": 0, "max": "*" },
+            {
+                "path": "RelativeBound.birthDate",
+                "min": 0, "max": "1",
+                "type": [{ "code": "date" }],
+                "minValueQuantity": duration.clone()
+            }
+        ]}
+    });
+    let conversion = convert(&sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    assert_eq!(value["elements"]["birthDate"]["minValue"], duration);
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+}
+
+/// A Quantity bound on a Quantity (or Quantity-derived) element is compared;
+/// it is not a Duration relative to now.
+#[test]
+fn a_quantity_bound_on_a_quantity_does_not_warn_as_duration() {
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/DoseBound",
+        "name": "DoseBound",
+        "kind": "resource",
+        "derivation": "specialization",
+        "type": "DoseBound",
+        "snapshot": { "element": [
+            { "path": "DoseBound", "min": 0, "max": "*" },
+            {
+                "path": "DoseBound.dose",
+                "min": 0, "max": "1",
+                "type": [{ "code": "Quantity" }],
+                "minValueQuantity": {
+                    "value": 1,
+                    "system": "http://unitsofmeasure.org",
+                    "code": "mg"
+                }
+            }
+        ]}
+    });
+    let conversion = convert(&sd).expect("conversion");
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+}
+
 /// Issue #3926: a `minValue[x]` / `maxValue[x]` on a multi-type choice lands
 /// only on the branch whose type matches the keyword suffix.
 #[test]

@@ -50,9 +50,17 @@ use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The special element type resolved dynamically from `data.resourceType`.
 const RESOURCE_TYPE_NAME: &str = "Resource";
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// A cooperative schema set (the *schemata*): insertion-ordered, ancestors
 /// first, deduplicated both by resolution key and by schema identity.
@@ -116,6 +124,8 @@ pub(super) struct WalkCtx<'a> {
     /// Pinned canonicals that resolved to another version. Side walks share
     /// the walk's list, so each canonical is reported once.
     version_notes: &'a RefCell<VersionNotes>,
+    /// Clock for Duration-relative min/maxValue, captured once per walk.
+    pub(super) now_unix_ms: i64,
 }
 
 /// See [`WalkCtx::version_notes`].
@@ -203,6 +213,7 @@ pub(super) fn validate(
         slice_undecided: Cell::new(false),
         side_walk: false,
         version_notes: &version_notes,
+        now_unix_ms: opts.now_unix_ms.unwrap_or_else(unix_now_ms),
     };
 
     // Root schema-set: resourceType, then meta.profile claims, then
@@ -269,6 +280,7 @@ pub(super) fn conforms_to(
         slice_undecided: Cell::new(false),
         side_walk: true,
         version_notes: ctx.version_notes,
+        now_unix_ms: ctx.now_unix_ms,
     };
     let mut set = SchemaSet::new();
     if let Some(resource_type) = resource_type {
