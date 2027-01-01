@@ -48,6 +48,9 @@ mod updated_since;
 #[path = "reindex/clear_interrupted.rs"]
 mod clear_interrupted;
 
+#[path = "reindex/resume_interrupted.rs"]
+mod resume_interrupted;
+
 #[cfg(feature = "R4")]
 #[path = "common/sof_pr410_views.rs"]
 mod sof_pr410_views;
@@ -4313,6 +4316,7 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
         "bulk_submit_files",
         "secondary_sync_failures",
         "search_layout",
+        "search_reindex_checkpoints",
     ];
     // Tenant-keyed collections that may legitimately be empty or absent here.
     const MAY_BE_EMPTY: &[&str] = &[
@@ -4369,6 +4373,10 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
                 "tenant_id": tenant,
                 "layout": "composite_tuple_code_v2",
             })
+            .await
+            .unwrap();
+        db.collection::<Document>("search_reindex_checkpoints")
+            .insert_one(doc! { "_id": { "tenant_id": tenant }, "run_id": "seed-run" })
             .await
             .unwrap();
     }
@@ -16210,6 +16218,33 @@ mod bulk_submit {
         .await;
     }
 
+    /// See `index_pending_contract::publication_records_the_owed_rebuild` (#4342).
+    #[tokio::test]
+    async fn test_submit_publication_records_the_owed_rebuild() {
+        let Some(backend) = create_backend("submit_publication_owes").await else {
+            return;
+        };
+        index_pending_contract::publication_records_the_owed_rebuild(
+            &backend,
+            &create_tenant("submit-publication-owes"),
+            true,
+        )
+        .await;
+    }
+
+    /// See `index_pending_contract::a_marker_without_types_is_cleared_unless_something_was_stored` (#4342).
+    #[tokio::test]
+    async fn test_submit_a_marker_without_types_is_cleared_unless_something_was_stored() {
+        let Some(backend) = create_backend("submit_no_types").await else {
+            return;
+        };
+        index_pending_contract::a_marker_without_types_is_cleared_unless_something_was_stored(
+            &backend,
+            &create_tenant("submit-no-types"),
+        )
+        .await;
+    }
+
     /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
     #[tokio::test]
     async fn test_submit_finished_rebuild_clears_the_marker() {
@@ -16224,6 +16259,56 @@ mod bulk_submit {
             &create_tenant("submit-index-pending-ledger"),
         )
         .await;
+    }
+
+    /// See `index_pending_contract::checkpoint_is_owned_isolated_and_invalidated` (#4342).
+    #[tokio::test]
+    async fn test_submit_checkpoint_is_owned_isolated_and_invalidated() {
+        let Some(backend) = create_backend("submit_checkpoint").await else {
+            return;
+        };
+        index_pending_contract::checkpoint_is_owned_isolated_and_invalidated(
+            &backend,
+            &create_tenant("submit-checkpoint"),
+        )
+        .await;
+    }
+
+    /// #4342: under a role that lists HFS's collections and predates
+    /// `search_reindex_checkpoints`, whatever worked before still does, and the
+    /// marker is recorded.
+    #[tokio::test]
+    async fn test_submit_without_access_to_the_checkpoints() {
+        const APP: &str = "checkpoints-refused";
+        let Some(backend) = create_backend_with_app_name("checkpoints_refused", APP).await else {
+            return;
+        };
+        let tenant = create_tenant("checkpoints-refused");
+        let namespace = format!(
+            "{}.search_reindex_checkpoints",
+            backend.config().database_name
+        );
+        let Some(refused) = FailPoint::enable(
+            APP,
+            doc! {
+                "failCommands": ["find", "update", "delete"],
+                "namespace": namespace,
+                "errorCode": 13,
+            },
+            doc! { "times": 1000 },
+        )
+        .await
+        else {
+            return;
+        };
+        let registries = backend.tenant_registries().clone();
+        index_pending_contract::refused_checkpoints_break_nothing(
+            &Arc::new(backend),
+            registries,
+            &tenant,
+        )
+        .await;
+        assert!(refused.off_and_count().await > 0);
     }
 
     mod claim_contract {
@@ -18196,6 +18281,7 @@ mod bulk_submit {
                 &first_lease,
                 std::slice::from_ref(&record),
                 ManifestPublicationStatus::Completed,
+                None,
             )
             .await
             .unwrap();
@@ -18221,6 +18307,7 @@ mod bulk_submit {
                 &second_lease,
                 &[second_record],
                 ManifestPublicationStatus::Completed,
+                None,
             )
             .await
             .unwrap();
@@ -23414,6 +23501,93 @@ async fn mongodb_reindex_clear_interrupted_completed_run_sweeps_orphans() {
     let backend = Arc::new(backend);
     let registries = backend.tenant_registries().clone();
     clear_interrupted::assert_completed_clear_existing_sweeps_orphans(backend, registries).await;
+}
+
+#[tokio::test]
+async fn mongodb_reindex_checkpoint_resumes_an_interrupted_rebuild() {
+    let Some(backend) = create_backend("checkpoint_resume").await else {
+        eprintln!(
+            "Skipping mongodb_reindex_checkpoint_resumes_an_interrupted_rebuild \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let backend = Arc::new(backend);
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_interrupted_rebuild_resumes(backend, registries).await;
+}
+
+#[tokio::test]
+async fn mongodb_reindex_checkpoint_survives_another_pending_manifest() {
+    let Some(backend) = create_backend("checkpoint_two_manifests").await else {
+        eprintln!(
+            "Skipping mongodb_reindex_checkpoint_survives_another_pending_manifest \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let backend = Arc::new(backend);
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_another_pending_manifest_keeps_the_progress(backend, registries)
+        .await;
+}
+
+#[tokio::test]
+async fn mongodb_reindex_restart_repeats_only_the_manifests_under_way() {
+    let Some(backend) = create_backend("restart_small_manifests").await else {
+        eprintln!(
+            "Skipping mongodb_reindex_restart_repeats_only_the_manifests_under_way \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let backend = Arc::new(backend);
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_a_restart_repeats_only_the_manifests_under_way(backend, registries)
+        .await;
+}
+
+#[tokio::test]
+async fn mongodb_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker() {
+    let Some(backend) = create_backend("checkpoint_finished").await else {
+        eprintln!(
+            "Skipping mongodb_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let backend = Arc::new(backend);
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_finished_rebuild_is_not_repeated(backend, registries).await;
+}
+
+#[tokio::test]
+async fn mongodb_expired_submission_waits_for_its_owed_rebuild() {
+    let Some(backend) = create_backend("expired_pending").await else {
+        eprintln!(
+            "Skipping mongodb_expired_submission_waits_for_its_owed_rebuild \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    resume_interrupted::assert_an_expired_submission_waits_for_its_rebuild(&backend).await;
+}
+
+#[tokio::test]
+async fn mongodb_reindex_checkpoint_invalidated_while_counting_is_not_resumed() {
+    let Some(backend) = create_backend("checkpoint_invalidated").await else {
+        eprintln!(
+            "Skipping mongodb_reindex_checkpoint_invalidated_while_counting_is_not_resumed \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let backend = Arc::new(backend);
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_a_checkpoint_invalidated_while_counting_is_not_resumed(
+        backend, registries,
+    )
+    .await;
 }
 
 #[tokio::test]

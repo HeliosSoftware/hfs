@@ -1281,12 +1281,14 @@ impl SubmitWorkerStorage for S3Backend {
 
     /// Publishes by canonical validation, then fenced per-row writes and the
     /// fenced terminal update. S3 provides no cross-object transaction; this
-    /// intentionally preserves the existing non-atomic backend behavior.
+    /// intentionally preserves the existing non-atomic backend behavior. The
+    /// rebuild marker is not kept here (see `records_index_pending`).
     async fn publish_manifest_artifacts(
         &self,
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+        _index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError> {
         let canonical = canonical_publication_files(files).map_err(LeaseError::Storage)?;
         for file in &canonical {

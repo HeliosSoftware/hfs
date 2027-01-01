@@ -38,6 +38,7 @@ use crate::core::bulk_submit_publication::{ManifestPublicationResult, ManifestPu
 use crate::core::bulk_submit_receipts::{ReceiptSpools, SPOOL_BUFFER_BYTES, Spool};
 use crate::core::write_observer::{WriteEvent, WriteObserver, WriteOrigin};
 use crate::error::{BulkSubmitError, StorageError, StorageResult};
+use crate::search::reindex_checkpoint::{CheckpointProgress, ReindexCheckpoint};
 use crate::tenant::TenantContext;
 
 /// What pushing a manifest's ingested resources into the deployment's
@@ -472,8 +473,9 @@ pub trait SubmitClaimStrategy: Send + Sync {
 /// finishes: the marker lives on the manifest row it already owns (#1125).
 #[async_trait]
 impl<T: SubmitWorkerStorage> crate::search::reindex::DeferredReindexLedger for T {
-    async fn rebuild_finished(&self, tenant: &TenantContext, manifest_id: &str) {
-        if let Err(e) = self.clear_manifest_index_pending(tenant, manifest_id).await {
+    async fn rebuild_finished(&self, tenant: &TenantContext, manifest_id: &str) -> bool {
+        let cleared = self.clear_manifest_index_pending(tenant, manifest_id).await;
+        if let Err(e) = &cleared {
             tracing::warn!(
                 tenant = %tenant.tenant_id(),
                 manifest = %manifest_id,
@@ -481,6 +483,37 @@ impl<T: SubmitWorkerStorage> crate::search::reindex::DeferredReindexLedger for T
                 "search index rebuilt, but the marker that says it was owed could not be cleared; startup may run it again"
             );
         }
+        cleared.is_ok()
+    }
+
+    async fn load_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        self.load_reindex_checkpoint(tenant).await
+    }
+
+    async fn begin_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
+    ) -> StorageResult<bool> {
+        self.begin_reindex_checkpoint(tenant, checkpoint, continues)
+            .await
+    }
+
+    async fn save_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        self.save_reindex_checkpoint(tenant, run_id, progress).await
+    }
+
+    async fn clear_checkpoint(&self, tenant: &TenantContext, run_id: &str) -> StorageResult<()> {
+        self.clear_reindex_checkpoint(tenant, run_id).await
     }
 }
 
@@ -501,6 +534,119 @@ pub struct PendingReindex {
     /// that instant less the safety margin instead of walking the types
     /// whole (#945 L3). `None` when the row does not say.
     pub added_at: Option<DateTime<Utc>>,
+}
+
+/// Every manifest that still owes a rebuild, oldest first.
+pub async fn all_manifests_awaiting_reindex<J>(jobs: &J) -> StorageResult<Vec<PendingReindex>>
+where
+    J: SubmitWorkerStorage + ?Sized,
+{
+    let mut limit = 256_u32;
+    loop {
+        let pending = jobs.list_manifests_awaiting_reindex(limit).await?;
+        if pending.len() < limit as usize {
+            return Ok(pending);
+        }
+        limit = limit.saturating_mul(8);
+    }
+}
+
+/// Clears the marker of a `manifest` listed without a type, if it stored nothing:
+/// no rebuild would ever clear it, and until then its submission is not purged
+/// (#4342). If its counters say that it did store something, or cannot be read,
+/// the marker stays.
+pub async fn clear_empty_pending_reindex<J>(jobs: &J, manifest: &PendingReindex)
+where
+    J: BulkSubmitProvider + SubmitWorkerStorage + ?Sized,
+{
+    let cleared: StorageResult<bool> = async {
+        let stored = jobs
+            .get_manifest(
+                &manifest.tenant,
+                &manifest.submission,
+                &manifest.manifest_id,
+            )
+            .await?;
+        if stored.is_some_and(|stored| stored.processed_entries > 0) {
+            return Ok(false);
+        }
+        jobs.clear_manifest_index_pending(&manifest.tenant, &manifest.manifest_id)
+            .await?;
+        Ok(true)
+    }
+    .await;
+    let (submission, manifest_id) = (&manifest.submission, &manifest.manifest_id);
+    match cleared {
+        Ok(true) => tracing::info!(
+            submission = %submission,
+            manifest = %manifest_id,
+            "the manifest stored no resource, so it owes no search-index rebuild"
+        ),
+        Ok(false) => tracing::warn!(
+            submission = %submission,
+            manifest = %manifest_id,
+            "the manifest owes a search-index rebuild, but nothing says of which types; run $reindex to make its resources searchable. $reindex does not clear this marker, so the warning repeats and the submission is kept"
+        ),
+        Err(e) => tracing::warn!(
+            submission = %submission,
+            manifest = %manifest_id,
+            error = %e,
+            "could not tell whether the manifest owes a search-index rebuild; the next start looks again"
+        ),
+    }
+}
+
+/// Puts the manifests a stored checkpoint names ahead of their tenant's other
+/// pending manifests, keeping the order otherwise (#4342).
+///
+/// The first manifest re-fired for a tenant starts a rebuild of its own, and a
+/// rebuild can only continue from a checkpoint that names all of its manifests.
+/// An older manifest that was still waiting when the server stopped would
+/// otherwise go first and discard the progress of the rebuild that was running.
+pub async fn order_pending_reindexes<J>(
+    jobs: &J,
+    pending: Vec<PendingReindex>,
+) -> Vec<PendingReindex>
+where
+    J: SubmitWorkerStorage + ?Sized,
+{
+    let mut checkpoints: std::collections::HashMap<String, Option<ReindexCheckpoint>> =
+        std::collections::HashMap::new();
+    for manifest in &pending {
+        let tenant_id = manifest.tenant.tenant_id().as_str();
+        if checkpoints.contains_key(tenant_id) {
+            continue;
+        }
+        let checkpoint = jobs
+            .load_reindex_checkpoint(&manifest.tenant)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    tenant = %tenant_id,
+                    error = %e,
+                    "could not read the search index rebuild checkpoint"
+                );
+                None
+            });
+        checkpoints.insert(tenant_id.to_string(), checkpoint);
+    }
+    checkpointed_first(pending, |manifest| {
+        checkpoints
+            .get(manifest.tenant.tenant_id().as_str())
+            .and_then(Option::as_ref)
+            .is_some_and(|checkpoint| checkpoint.names_manifest(&manifest.manifest_id))
+    })
+}
+
+/// Moves the manifests `is_checkpointed` accepts to the front, keeping the
+/// order within both groups.
+fn checkpointed_first(
+    pending: Vec<PendingReindex>,
+    is_checkpointed: impl Fn(&PendingReindex) -> bool,
+) -> Vec<PendingReindex> {
+    let (mut first, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(is_checkpointed);
+    first.extend(rest);
+    first
 }
 
 /// Worker-owned mutations of manifest/submission state.
@@ -606,11 +752,20 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// the canonical set, record each artifact in turn, then write the terminal
     /// state. Those adapters do not provide atomic full-set publication or
     /// same-token replay markers.
+    ///
+    /// `index_pending` names the types of the search-index rebuild the manifest
+    /// owes from here on, `None` when it owes none. A store that keeps the
+    /// marker ([`Self::records_index_pending`]) writes it, with everything
+    /// [`Self::mark_manifest_index_pending`] does, in the same atomic write that
+    /// makes the manifest terminal: nothing looks at a terminal manifest again,
+    /// so a stop between two writes would lose the rebuild for good (#4342).
+    /// `AlreadyPublished` does not set it again.
     async fn publish_manifest_artifacts(
         &self,
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError>;
 
     /// Marks the manifest `completed`. Fenced.
@@ -767,7 +922,10 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// move `updated_at`, so age alone does not mean idle. That holds for
     /// `complete` too -- it says the submitter will send no further manifests,
     /// not that the registered ones are done, and a large manifest can ingest
-    /// for longer than the TTL.
+    /// for longer than the TTL. Nor is a submission listed, `aborted` ones
+    /// included, while a manifest of it owes a search-index rebuild
+    /// ([`Self::mark_manifest_index_pending`]): the marker goes with the manifest,
+    /// and a restart would then not resume the rebuild (#4342).
     /// Each entry carries the stored status so [`sweep_expired_submissions`]
     /// can abort the abandoned ones (which resets `updated_at`, giving them one
     /// more TTL of grace) and purge the terminal ones.
@@ -784,7 +942,7 @@ pub trait SubmitWorkerStorage: Send + Sync {
     ///
     /// Re-checks atomically that the submission is still terminal, that
     /// `updated_at < cutoff` and that it has no `pending` / `processing`
-    /// manifest; returns `Ok(false)` (and deletes nothing) when it is not, or
+    /// manifest and none that owes a search-index rebuild; returns `Ok(false)` (and deletes nothing) when it is not, or
     /// when it no longer exists. Idempotent. Callers must delete the
     /// output-store objects first ([`sweep_expired_submissions`] does): once the
     /// record is gone nothing can find those objects any more.
@@ -802,6 +960,10 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// [`Self::list_manifests_awaiting_reindex`]. The default does nothing: a
     /// backend that cannot record it behaves exactly as before, and says so
     /// through [`Self::records_index_pending`].
+    ///
+    /// The worker does not call this: it has the marker written by
+    /// [`Self::publish_manifest_artifacts`]. This marks a manifest outside a
+    /// publication.
     async fn mark_manifest_index_pending(
         &self,
         lease: &ManifestLease,
@@ -840,6 +1002,66 @@ pub trait SubmitWorkerStorage: Send + Sync {
     ) -> StorageResult<Vec<PendingReindex>> {
         let _ = limit;
         Ok(Vec::new())
+    }
+
+    /// The progress of the tenant's automatic rebuild, if any is stored and
+    /// this build can read it (#4342). See
+    /// [`crate::search::reindex_checkpoint`] for what a store that overrides
+    /// the checkpoint methods has to guarantee. The defaults store nothing,
+    /// so an interrupted rebuild starts over.
+    async fn load_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        let _ = tenant;
+        Ok(None)
+    }
+
+    /// Stores `checkpoint` as the tenant's, and returns whether it did.
+    ///
+    /// With `continues: None` it replaces the old one, whoever owned it; this is
+    /// the only checkpoint call that creates a row, and it returns `false` only
+    /// if the store keeps no checkpoints. With `Some(run_id)` the checkpoint was
+    /// read from that run, and takes over from it only if the run still owns it:
+    /// one that was invalidated since must not come back. It must never insert.
+    async fn begin_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
+    ) -> StorageResult<bool> {
+        let (_, _, _) = (tenant, checkpoint, continues);
+        Ok(false)
+    }
+
+    /// Overwrites the progress of the tenant's checkpoint if `run_id` still
+    /// owns it. `false` means it does not (taken over, purged or invalidated)
+    /// and nothing was written; it must never insert.
+    async fn save_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        let (_, _, _) = (tenant, run_id, progress);
+        Ok(false)
+    }
+
+    /// Deletes the tenant's checkpoint if `run_id` still owns it.
+    async fn clear_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+    ) -> StorageResult<()> {
+        let (_, _) = (tenant, run_id);
+        Ok(())
+    }
+
+    /// Deletes the checkpoints of every tenant that has no manifest awaiting
+    /// a rebuild, and returns how many. Startup calls it: nothing will ever
+    /// resume those.
+    async fn clear_orphaned_reindex_checkpoints(&self) -> StorageResult<u64> {
+        Ok(0)
     }
 
     /// Records a transaction time on the submission when its status manifest is first
@@ -1011,6 +1233,28 @@ pub struct DeferredReindexContext {
     /// resources of the requested types stored since then, instead of the
     /// types whole, tenant-wide. `None` asks for the whole types, as before.
     pub ingested_since: Option<DateTime<Utc>>,
+    /// The rebuilds this one is resumed with, if a restarted server does.
+    pub resumed: Option<ResumedRebuilds>,
+}
+
+/// The rebuilds one start resumes, over all tenants. The stop may have taken the
+/// counters the store keeps its planner statistics by, so they are refreshed
+/// whatever the size of the rebuilds, but only once, after the last of them: the
+/// tables are the same for every tenant (#4342).
+#[derive(Clone, Debug)]
+pub struct ResumedRebuilds(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ResumedRebuilds {
+    /// `manifests` is how many of them [`fire_deferred_reindex`] is called for.
+    pub fn new(manifests: usize) -> Self {
+        Self(Arc::new(manifests.into()))
+    }
+
+    /// Notes that the rebuild of one manifest is over, and returns whether it was
+    /// the last.
+    pub(crate) fn finish_one(&self) -> bool {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1
+    }
 }
 
 /// How the deferred rebuild after a manifest is scoped to what the manifest
@@ -1162,6 +1406,8 @@ where
 /// A ledger that cannot be read, or that names nothing, falls back to the
 /// time-scoped types: the receipts are an optimisation, never the only
 /// record that a rebuild is owed.
+///
+/// `resumed` is [`DeferredReindexContext::resumed`].
 #[allow(clippy::too_many_arguments)]
 pub async fn fire_deferred_reindex<J>(
     jobs: &J,
@@ -1172,6 +1418,7 @@ pub async fn fire_deferred_reindex<J>(
     types: Vec<String>,
     added_at: Option<DateTime<Utc>>,
     scoping: DeferredReindexScoping,
+    resumed: Option<&ResumedRebuilds>,
 ) where
     J: BulkSubmitProvider + ?Sized,
 {
@@ -1180,6 +1427,7 @@ pub async fn fire_deferred_reindex<J>(
         manifest_id: Some(manifest_id.to_string()),
         ingested_since: added_at
             .map(|added_at| deferred_reindex_since(added_at, scoping.since_margin)),
+        resumed: resumed.cloned(),
     };
     match deferred_reindex_ledger_ids(jobs, tenant, submission, manifest_id, scoping.ids_max).await
     {
@@ -1254,6 +1502,11 @@ pub trait DeferredReindexHook: Send + Sync {
         self.reindex_types_with_context(tenant, types.into_iter().collect(), context)
             .await;
     }
+
+    /// Waits while so much named work is queued that more should not be read
+    /// yet. For a restarted server, which may find any number of manifests
+    /// pending; the worker never waits.
+    async fn wait_for_room(&self) {}
 }
 
 /// Turns each committed ingestion batch into [`WriteEvent::Counts`] for the
@@ -2595,6 +2848,7 @@ where
                     keeper,
                     Vec::new(),
                     ManifestPublicationStatus::Completed,
+                    None,
                 )
                 .await?;
             return Ok(());
@@ -3396,8 +3650,15 @@ where
             }
             None => ManifestPublicationStatus::Completed,
         };
+        // The rebuild the manifest owes is recorded with its terminal state. It
+        // owes one only if something here will run it: without a hook the
+        // operator is told to run `$reindex` instead.
+        let owed = deferred_reindex_scope(self.defer_indexing, &manifest.output, &sync)
+            .filter(|_| self.reindex_hook.is_some())
+            .map(|scope| scope.types())
+            .filter(|types| !types.is_empty());
         let published = self
-            .publish_collected_artifacts(&lease, keeper, records, terminal)
+            .publish_collected_artifacts(&lease, keeper, records, terminal, owed.as_deref())
             .await?;
         crate::perf::log_submit_runtime_metrics();
 
@@ -3927,6 +4188,7 @@ where
                 keeper,
                 files,
                 ManifestPublicationStatus::Failed { error_message },
+                None,
             )
             .await?;
         Ok(())
@@ -3994,10 +4256,11 @@ where
         keeper: LeaseKeeper,
         files: Vec<SubmitFileRecord>,
         terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> StorageResult<bool> {
         let outcome = self
             .jobs
-            .publish_manifest_artifacts(lease, &files, terminal)
+            .publish_manifest_artifacts(lease, &files, terminal, index_pending)
             .await;
         drop(keeper);
         match outcome {
@@ -4034,16 +4297,9 @@ where
         }
         match (&self.reindex_hook, types.is_empty()) {
             (Some(hook), false) => {
-                // Recorded before the hook runs: a crash between here and the
-                // end of the rebuild leaves the marker, and startup re-fires it.
-                if let Err(e) = self.jobs.mark_manifest_index_pending(lease, &types).await {
-                    tracing::warn!(
-                        submission = %lease.submission_id,
-                        manifest = %lease.manifest_id,
-                        error = %e,
-                        "could not record that this manifest owes a search-index rebuild; a restart before it finishes will not resume it"
-                    );
-                }
+                // The publication already recorded that the rebuild is owed: a
+                // crash from here to its end leaves the marker, and startup
+                // re-fires it.
                 // Indexed during ingest: only what the sink rejected is
                 // missing, and the sink names each resource — rebuilding
                 // their whole types would re-walk millions of rows for a
@@ -4053,6 +4309,7 @@ where
                         submission_id: Some(lease.submission_id.to_string()),
                         manifest_id: Some(lease.manifest_id.clone()),
                         ingested_since: None,
+                        resumed: None,
                     };
                     tracing::info!(
                         submission = %lease.submission_id,
@@ -4095,6 +4352,7 @@ where
                     types,
                     added_at,
                     self.reindex_scoping,
+                    None,
                 )
                 .await;
             }
@@ -10384,6 +10642,129 @@ mod tests {
         );
     }
 
+    /// #4342: a restart finds every pending manifest, however many there are.
+    #[tokio::test]
+    async fn every_pending_manifest_is_listed() {
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tenant = tenant();
+        let submission = SubmissionId::generate("many");
+        backend
+            .create_submission(&tenant, &submission, None)
+            .await
+            .unwrap();
+        for (added, total) in [(256, 256), (44, 300)] {
+            for _ in 0..added {
+                backend
+                    .add_manifest(&tenant, &submission, None, None)
+                    .await
+                    .unwrap();
+            }
+            backend
+                .get_connection()
+                .unwrap()
+                .execute("UPDATE bulk_manifests SET index_pending = 1", [])
+                .unwrap();
+            let pending = all_manifests_awaiting_reindex(backend.as_ref())
+                .await
+                .unwrap();
+            let distinct: std::collections::BTreeSet<_> =
+                pending.iter().map(|p| p.manifest_id.as_str()).collect();
+            assert_eq!((pending.len(), distinct.len()), (total, total));
+        }
+    }
+
+    /// #4342: a stop right before the marker is written must not leave the
+    /// manifest terminal, because nothing looks at a terminal manifest again.
+    /// The trigger is that stop.
+    #[tokio::test]
+    async fn a_manifest_turns_terminal_together_with_the_rebuild_it_owes() {
+        for (second_type, terminal) in [
+            ("Patient", ManifestStatus::Completed),
+            // The second file is refused: what the first one committed is owed.
+            ("NotAType", ManifestStatus::Failed),
+        ] {
+            let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+            backend.init_schema().unwrap();
+            backend
+                .get_connection()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER stop_at_the_marker
+                     BEFORE UPDATE OF index_pending ON bulk_manifests
+                     BEGIN SELECT RAISE(ABORT, 'power cut'); END",
+                )
+                .unwrap();
+            let tenant = tenant();
+            let submission = seed(&backend, &tenant).await;
+            let directory = tempfile::tempdir().unwrap();
+            let files = vec![
+                (
+                    "http://provider/first.ndjson",
+                    "{\"resourceType\":\"Patient\",\"id\":\"p0\"}\n".to_string(),
+                ),
+                (
+                    "http://provider/second.ndjson",
+                    "{\"resourceType\":\"Patient\",\"id\":\"p1\"}\n".to_string(),
+                ),
+            ];
+            let hook = Arc::new(MockReindexHook {
+                calls: std::sync::Mutex::new(Vec::new()),
+                contexts: std::sync::Mutex::new(Vec::new()),
+                resources: std::sync::Mutex::new(Vec::new()),
+            });
+            let worker = DefaultSubmitWorker::new(
+                backend.clone(),
+                Arc::new(observed_manifest(
+                    files,
+                    vec![
+                        ("Patient", "http://provider/first.ndjson"),
+                        (second_type, "http://provider/second.ndjson"),
+                    ],
+                    None,
+                )),
+                Arc::new(LocalFsOutputStore::new(
+                    directory.path().to_path_buf(),
+                    "http://localhost",
+                )),
+                WorkerId::new("w"),
+            )
+            .with_deferred_indexing(true, Some(hook));
+            let lease = backend
+                .claim_next_manifest(&WorkerId::new("w"), StdDuration::from_secs(60))
+                .await
+                .unwrap()
+                .expect("claimable manifest");
+            let status = || async {
+                backend
+                    .get_manifest(&tenant, &submission, &lease.manifest_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+            };
+
+            let _ = worker.run_job(lease.clone()).await;
+            assert_eq!(status().await, ManifestStatus::Processing);
+
+            backend
+                .get_connection()
+                .unwrap()
+                .execute_batch("DROP TRIGGER stop_at_the_marker")
+                .unwrap();
+            worker.run_job(lease.clone()).await.unwrap();
+            assert_eq!(status().await, terminal);
+            assert_eq!(
+                backend
+                    .list_manifests_awaiting_reindex(10)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
     /// #945 L3: a manifest within `ids_max` is rebuilt from its receipts —
     /// every resource it wrote, once, sorted.
     #[tokio::test]
@@ -13235,6 +13616,7 @@ mod tests {
                 keeper,
                 Vec::new(),
                 ManifestPublicationStatus::Completed,
+                None,
             )
             .await;
         assert!(first.unwrap());
@@ -13251,6 +13633,7 @@ mod tests {
                 keeper,
                 Vec::new(),
                 ManifestPublicationStatus::Completed,
+                None,
             )
             .await;
         assert!(!second.unwrap());
@@ -14657,9 +15040,10 @@ mod tests {
             lease: &ManifestLease,
             files: &[SubmitFileRecord],
             terminal: ManifestPublicationStatus,
+            index_pending: Option<&[String]>,
         ) -> Result<ManifestPublicationResult, LeaseError> {
             self.inner
-                .publish_manifest_artifacts(lease, files, terminal)
+                .publish_index_pending(lease, files, terminal, index_pending)
                 .await
         }
         async fn finish_manifest(&self, lease: &ManifestLease) -> Result<(), LeaseError> {
@@ -14916,5 +15300,32 @@ mod tests {
             manifests[0].status,
             crate::core::bulk_submit::ManifestStatus::Failed
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_order_tests {
+    use super::*;
+    use crate::tenant::{TenantId, TenantPermissions};
+
+    #[test]
+    fn checkpointed_manifests_are_fired_first_in_their_order() {
+        let pending = ["m-0", "m-1", "m-2", "m-3"]
+            .into_iter()
+            .map(|id| PendingReindex {
+                tenant: TenantContext::new(TenantId::new("t"), TenantPermissions::full_access()),
+                submission: SubmissionId::new("submitter", "submission"),
+                manifest_id: id.to_string(),
+                resource_types: vec!["Patient".to_string()],
+                added_at: None,
+            })
+            .collect();
+        let ordered: Vec<_> = checkpointed_first(pending, |m| {
+            ["m-1", "m-3"].contains(&m.manifest_id.as_str())
+        })
+        .into_iter()
+        .map(|m| m.manifest_id)
+        .collect();
+        assert_eq!(ordered, ["m-1", "m-3", "m-0", "m-2"]);
     }
 }

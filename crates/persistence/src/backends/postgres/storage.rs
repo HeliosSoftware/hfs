@@ -2868,6 +2868,9 @@ impl ResourceStorage for PostgresBackend {
             "DELETE FROM bulk_submit_files WHERE tenant_id = $1",
             "DELETE FROM bulk_manifests WHERE tenant_id = $1",
             "DELETE FROM bulk_submissions WHERE tenant_id = $1",
+            // After `bulk_manifests`: marking a manifest pending locks its row
+            // and then the checkpoint, so this order cannot deadlock with it.
+            "DELETE FROM search_reindex_checkpoints WHERE tenant_id = $1",
             "DELETE FROM secondary_sync_failures WHERE tenant_id = $1",
             // Export progress/files have no `tenant_id`; they hang off the job.
             "DELETE FROM bulk_export_files WHERE job_id IN \
@@ -5756,6 +5759,7 @@ impl PurgableStorage for PostgresBackend {
         )
         .await
         .or_query_error("Failed to purge search index")?;
+        delete_reindex_checkpoint_pg(&tx, tenant_id).await?;
 
         // See `purge`: blank prior bodies kept by the bulk-submit change log.
         tx.execute(
@@ -7559,9 +7563,73 @@ impl ReindexSource for PostgresBackend {
             skipped: Vec::new(),
         })
     }
+
+    /// `ANALYZE`s what searches read; without `force`, only a table for which it
+    /// is due ([`ANALYZE_DUE_SQL`]). A server that lost power also lost the
+    /// counters autovacuum decides by, so it may not do this by itself, and a
+    /// count over a rebuilt type outlived `statement_timeout`.
+    async fn refresh_planner_statistics(&self, force: bool) {
+        // With search offloaded `search_index` is not used.
+        let tables: &[&str] = if self.is_search_offloaded() {
+            &["resources"]
+        } else {
+            &["resources", "search_index"]
+        };
+        for table in tables {
+            if let Err(error) = self.analyze(table, force).await {
+                tracing::warn!(
+                    table,
+                    error = %error,
+                    "could not refresh the planner statistics after a search index rebuild; searches may be slow until ANALYZE runs"
+                );
+            }
+        }
+    }
 }
 
+/// Whether the table `$1` has no statistics, or more than twice the pages it had
+/// when they were taken. Analyzing a large `search_index` takes longer than the
+/// rebuild of a small manifest, so one that has them is left to autovacuum.
+/// `VACUUM` and `CREATE INDEX` bring `relpages` up to date and leave the
+/// statistics old, so this misses growth that one of them followed. The name
+/// resolves through the connection's `search_path`, as in the `ANALYZE`.
+const ANALYZE_DUE_SQL: &str = "\
+    SELECT NOT EXISTS (SELECT 1 FROM pg_stats s \
+                       WHERE s.schemaname = n.nspname AND s.tablename = c.relname) \
+        OR pg_relation_size(c.oid) / current_setting('block_size')::bigint \
+           > 2 * greatest(c.relpages, 1)::bigint \
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+    WHERE c.oid = to_regclass($1::text)";
+
 impl PostgresBackend {
+    /// One transaction per table, so that the lock on one is not held while the
+    /// other is analyzed.
+    async fn analyze(&self, table: &str, force: bool) -> StorageResult<()> {
+        let mut client = self.get_client().await?;
+        let due = force
+            || client
+                .query_one(ANALYZE_DUE_SQL, &[&table])
+                .await
+                .or_query_error("Failed to read the table's statistics")?
+                .get(0);
+        if !due {
+            return Ok(());
+        }
+        let tx = client
+            .transaction()
+            .await
+            .or_query_error("Failed to begin ANALYZE")?;
+        // The request timeout does not apply; waiting for a VACUUM or a schema
+        // change to let go of the table does have a limit.
+        tx.batch_execute("SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = '30s'")
+            .await
+            .or_query_error("Failed to set the ANALYZE timeouts")?;
+        tx.batch_execute(&format!("ANALYZE {table}"))
+            .await
+            .or_query_error("Failed to ANALYZE")?;
+        tx.commit().await.or_query_error("Failed to commit ANALYZE")
+    }
+
     /// Live resources of `resource_type` with an id in `range` (#1767),
     /// counted over `idx_resources_reindex_id`. The statement timeout is
     /// lifted for the count as in [`ReindexSource::count_resources`]: a
@@ -8400,6 +8468,10 @@ impl ReindexSource for SincePostgresReindexSource {
         self.backend
             .fetch_resources_by_ids(tenant, resource_type, ids)
             .await
+    }
+
+    async fn refresh_planner_statistics(&self, force: bool) {
+        self.backend.refresh_planner_statistics(force).await;
     }
 }
 
@@ -9735,6 +9807,10 @@ impl ReindexTarget for PostgresBackend {
         self.end_bulk_index_rebuild_pg().await
     }
 
+    async fn restore_bulk_indexes(&self) -> StorageResult<()> {
+        self.restore_bulk_indexes_pg().await
+    }
+
     async fn clear_search_index(&self, tenant: &TenantContext) -> StorageResult<u64> {
         self.clear_search_index_for_types(tenant, None).await
     }
@@ -9771,6 +9847,7 @@ impl ReindexTarget for PostgresBackend {
             )
             .await
             .or_query_error("Failed to clear FTS index")?;
+        delete_reindex_checkpoint_pg(&transaction, tenant_id).await?;
         match resource_types {
             Some(types) => {
                 for rt in types {
@@ -9887,6 +9964,22 @@ impl ReindexTarget for PostgresBackend {
             );
         }
     }
+}
+
+/// Deletes the tenant's rebuild checkpoint inside the caller's transaction,
+/// because that transaction removes index rows the checkpoint counts as
+/// written. A rebuild that skipped them would leave them missing (#4342).
+async fn delete_reindex_checkpoint_pg(
+    tx: &deadpool_postgres::Transaction<'_>,
+    tenant_id: &str,
+) -> StorageResult<()> {
+    tx.execute(
+        "DELETE FROM search_reindex_checkpoints WHERE tenant_id = $1",
+        &[&tenant_id],
+    )
+    .await
+    .or_query_error("Failed to delete the search index rebuild checkpoint")?;
+    Ok(())
 }
 
 /// Appends a dirty marker to `search_index_dirty` inside the caller's active

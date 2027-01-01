@@ -36,7 +36,10 @@ use crate::types::SearchQuery;
 use crate::types::{CursorValue, Page, PageCursor, PageInfo, StoredResource, merge_update_meta};
 
 use super::SqliteBackend;
-use super::bulk_submit::{retry_bookkeeping_on_busy_async, retry_bookkeeping_read_on_busy_async};
+use super::bulk_submit::{
+    delete_reindex_checkpoint, retry_bookkeeping_on_busy_async,
+    retry_bookkeeping_read_on_busy_async,
+};
 use super::search::writer::{SqlValue, SqliteSearchIndexWriter};
 use super::search_impl::invalid_cursor;
 
@@ -62,6 +65,10 @@ fn internal_error(message: String) -> StorageError {
         source: None,
     })
 }
+
+/// How many times a reindex page waits for the write lock, `busy_timeout` each,
+/// before it is given up on.
+const REINDEX_BEGIN_ATTEMPTS: u32 = 5;
 
 /// The per-resource errors for a reindex page whose `BEGIN` or `COMMIT`
 /// failed. Busy/locked means another writer held the lock past
@@ -1683,6 +1690,7 @@ impl ResourceStorage for SqliteBackend {
                     for sql in [
                         "DELETE FROM search_index WHERE tenant_id = ?1",
                         "DELETE FROM search_index_dirty WHERE tenant_id = ?1",
+                        "DELETE FROM search_reindex_checkpoints WHERE tenant_id = ?1",
                         "DELETE FROM resource_history WHERE tenant_id = ?1",
                         "DELETE FROM resources WHERE tenant_id = ?1",
                     ] {
@@ -4040,6 +4048,9 @@ impl PurgableStorage for SqliteBackend {
             params![tenant_id, resource_type],
         )
         .or_query_error("Failed to purge search index")?;
+        // Resources stored again under this type would be behind the cursor of
+        // an interrupted rebuild (#4342).
+        delete_reindex_checkpoint(&tx, tenant_id)?;
 
         // Delete the full-text rows: no cascade reaches an FTS5 virtual table.
         // See `purge_tenant_data` for why this is strict and ungated.
@@ -5883,20 +5894,37 @@ impl SqliteBackend {
         let prepared = self.prepare_index_batch(tenant_id, &items);
         let conn = match self.get_connection() {
             Ok(conn) => conn,
+            // No connection says nothing about the resources: retryable, or the
+            // rebuild would leave them unindexed for good (#4342).
             Err(e) => {
-                let msg = e.to_string();
+                let message = e.to_string();
                 return resources
                     .iter()
-                    .map(|_| Err(internal_error(msg.clone())))
+                    .map(|_| {
+                        Err(StorageError::Backend(BackendError::Unavailable {
+                            backend_name: "sqlite".to_string(),
+                            message: message.clone(),
+                        }))
+                    })
                     .collect();
             }
         };
         // A `BEGIN` that waits out `busy_timeout` behind another writer has
         // written nothing; the page comes back retryable
         // ([`reindex_page_errors`]) instead of falling to the row-by-row
-        // path, which would only wait out the same lock a second time.
-        if let Err(e) = conn.execute("BEGIN IMMEDIATE", []) {
-            return reindex_page_errors("Failed to begin reindex batch", &e, resources.len());
+        // path. Each attempt waits its own `busy_timeout`; a page given up on is
+        // written only when the run ends, and stops its stream's checkpoint.
+        let mut attempt = 1;
+        while let Err(e) = conn.execute("BEGIN IMMEDIATE", []) {
+            if attempt == REINDEX_BEGIN_ATTEMPTS || !crate::error::is_sqlite_busy_or_locked(&e) {
+                return reindex_page_errors("Failed to begin reindex batch", &e, resources.len());
+            }
+            tracing::warn!(
+                attempt,
+                max_attempts = REINDEX_BEGIN_ATTEMPTS,
+                "reindex page: another writer holds the database; waiting again"
+            );
+            attempt += 1;
         }
         match self.write_reindex_page_fast(&conn, tenant_id, resources, prepared) {
             Ok(results) => results,
@@ -6537,6 +6565,23 @@ impl ReindexTarget for SqliteBackend {
         .map_err(|e| internal_error(format!("bulk index rebuild end task failed: {e}")))?
     }
 
+    async fn restore_bulk_indexes(&self) -> StorageResult<()> {
+        if self.is_search_offloaded() {
+            return Ok(());
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let active = BULK_INDEX_REBUILDS.lock();
+            // A run inside the window builds them when it leaves.
+            if *active == 0 {
+                build_search_value_indexes(&*this.get_connection()?)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| internal_error(format!("bulk index restore task failed: {e}")))?
+    }
+
     async fn clear_search_index(&self, tenant: &TenantContext) -> StorageResult<u64> {
         self.clear_search_index_for_types(tenant, None).await
     }
@@ -6578,6 +6623,9 @@ impl ReindexTarget for SqliteBackend {
                     rusqlite::params_from_iter(values.iter()),
                 )
                 .or_query_error("Failed to clear search index")?;
+            // An interrupted rebuild must not skip rows that are now gone
+            // (#4342).
+            delete_reindex_checkpoint(&conn, tenant_id)?;
 
             // Clear the full-text rows too, matching PostgreSQL. This is only
             // sound because `write_search_entries` above now repopulates them;
@@ -7768,7 +7816,7 @@ mod tests {
             &db_path,
             SqliteBackendConfig {
                 max_connections: 2,
-                busy_timeout_ms: 20,
+                busy_timeout_ms: 200,
                 ..Default::default()
             },
         )
@@ -7819,6 +7867,18 @@ mod tests {
                 other => panic!("a busy page must stay retryable, got {other:?}"),
             }
         }
+
+        // One that lets go within a few waits costs the page nothing.
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            writer.execute_batch("ROLLBACK;").unwrap();
+        });
+        let results = backend
+            .write_search_entries_page(&tenant, &page.resources)
+            .await;
+        release.join().unwrap();
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
 
         // Once the lock is free the same page goes through.
         let results = backend
@@ -8245,7 +8305,15 @@ mod tests {
         backend.begin_bulk_index_rebuild().await.unwrap();
         backend.end_bulk_index_rebuild().await.unwrap();
         assert_eq!(index_names(&backend), kept);
+        // A run that only restores leaves them to the one inside the window.
+        backend.restore_bulk_indexes().await.unwrap();
+        assert_eq!(index_names(&backend), kept);
         backend.end_bulk_index_rebuild().await.unwrap();
+        assert_eq!(index_names(&backend), before);
+        // Once no run is inside, it builds what a failed end left out (#4342).
+        super::super::schema::drop_bulk_rebuild_indexes(&backend.get_connection().unwrap())
+            .unwrap();
+        backend.restore_bulk_indexes().await.unwrap();
         assert_eq!(index_names(&backend), before);
 
         // The whole run, through the driver, on a database whose rows were
@@ -9248,6 +9316,48 @@ mod tests {
             params![tenant],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO search_reindex_checkpoints (tenant_id, run_id, scope, progress)
+             VALUES (?1, 'run', '{}', '{}')",
+            params![tenant],
+        )
+        .unwrap();
+    }
+
+    /// Clearing the index of any type, or purging a type, removes what an
+    /// interrupted rebuild would skip, so its checkpoint goes too (#4342).
+    #[tokio::test]
+    async fn clearing_the_index_or_purging_a_type_drops_the_reindex_checkpoint() {
+        let backend = create_test_backend();
+        let acme = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        let checkpoints = |tenant: &str| {
+            count_tenant_rows(
+                &backend.get_connection().unwrap(),
+                "search_reindex_checkpoints",
+                tenant,
+            )
+        };
+        seed_bulk_state(&backend.get_connection().unwrap(), "acme");
+        seed_bulk_state(&backend.get_connection().unwrap(), "other");
+
+        backend
+            .clear_search_index_for_types(&acme, Some(&["Patient".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(checkpoints("acme"), 0);
+
+        backend
+            .get_connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO search_reindex_checkpoints (tenant_id, run_id, scope, progress)
+                 VALUES ('acme', 'run', '{}', '{}')",
+                [],
+            )
+            .unwrap();
+        backend.purge_all(&acme, "Observation").await.unwrap();
+        assert_eq!(checkpoints("acme"), 0);
+        assert_eq!(checkpoints("other"), 1, "another tenant's is untouched");
     }
 
     fn count_tenant_rows(conn: &rusqlite::Connection, table: &str, tenant: &str) -> i64 {
@@ -9599,6 +9709,40 @@ mod tests {
         holder.join().unwrap();
         assert_eq!(events.into_inner(), vec!["heartbeat", "call"]);
         answer.expect("the call succeeds once a connection frees up")
+    }
+
+    /// A rebuild page that gets no pooled connection wrote nothing and says
+    /// nothing about its resources: they stay retryable (#4342).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reindex_page_without_a_pooled_connection_is_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let mut page = Vec::new();
+        for _ in 0..2 {
+            let created = backend
+                .create(&tenant, "Patient", json!({}), FhirVersion::default())
+                .await
+                .unwrap();
+            page.push(created);
+        }
+
+        let held = backend.get_connection().unwrap();
+        let outcomes = backend.write_search_entries_page(&tenant, &page).await;
+        drop(held);
+        assert_eq!(outcomes.len(), 2);
+        for outcome in outcomes {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(StorageError::Backend(BackendError::Unavailable { .. }))
+                ),
+                "{outcome:?}"
+            );
+        }
+
+        let outcomes = backend.write_search_entries_page(&tenant, &page).await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
     }
 
     /// #3129: `read` waits for a pooled connection on a blocking thread.

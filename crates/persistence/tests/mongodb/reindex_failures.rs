@@ -13,7 +13,7 @@ use super::*;
 use crate::bulk_submit::FailPoint;
 use futures::{FutureExt, TryStreamExt};
 use helios_persistence::error::StorageResult;
-use helios_persistence::search::{ReindexPageStats, ReindexTarget};
+use helios_persistence::search::{ReindexIdRange, ReindexPageStats, ReindexSource, ReindexTarget};
 use helios_persistence::types::StoredResource;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
@@ -701,6 +701,83 @@ async fn mongodb_integration_reindex_verification_id_read_failure_fails_the_page
     .catch_unwind()
     .await;
     checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// `mongos` refuses a read with 133 while a shard has no primary. The walk's reads
+/// must be retryable then: a permanent error right after a resume discards the
+/// stored cursor (#4342).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mongodb_integration_reindex_source_reads_without_a_primary_are_retryable() {
+    let Some((backend, tenant, page, db)) = failure_fixture(false, false).await else {
+        skip_or_fail_unavailable("reindex source test requires MongoDB");
+        return;
+    };
+    let ids: Vec<String> = page.iter().map(|r| r.id().to_string()).collect();
+    let since = Arc::new(backend.clone())
+        .with_updated_since(chrono::Utc::now() - chrono::Duration::hours(1))
+        .expect("time-scoped view");
+    let range = Arc::new(backend.clone())
+        .with_id_range(ReindexIdRange {
+            start: Some("obs-10".to_string()),
+            end: None,
+        })
+        .expect("id-range view");
+    let cursor = backend
+        .fetch_resources_page(&tenant, "Observation", None, 10)
+        .await
+        .expect("first page")
+        .next_cursor
+        .expect("40 resources do not fit in a page of 10");
+    for (code, transient) in [(133, true), (2, false)] {
+        let Some(failpoint) = FailPoint::enable(
+            backend.config().app_name_or_default(),
+            doc! {
+                // `count_documents` is an aggregate.
+                "failCommands": ["find", "aggregate", "distinct"],
+                "namespace": format!("{}.resources", db.name()),
+                "errorCode": code,
+            },
+            doc! { "times": 100 },
+        )
+        .await
+        else {
+            skip_or_fail_unavailable("reindex source test requires enableTestCommands=1");
+            return;
+        };
+        let start = backend
+            .fetch_resources_page(&tenant, "Observation", None, 10)
+            .await
+            .map(|_| ());
+        let resumed = backend
+            .fetch_resources_page(&tenant, "Observation", Some(&cursor), 10)
+            .await
+            .map(|_| ());
+        let by_ids = backend
+            .fetch_resources_by_ids(&tenant, "Observation", &ids)
+            .await
+            .map(|_| ());
+        let count = backend.count_resources(&tenant, "Observation").await;
+        let count_since = since.count_resources(&tenant, "Observation").await;
+        let count_range = range.count_resources(&tenant, "Observation").await;
+        let types = backend.list_resource_types(&tenant).await;
+        failpoint.off_and_count().await;
+        for (read, outcome) in [
+            ("types", types.map(|_| ())),
+            ("start", start),
+            ("resumed", resumed),
+            ("by ids", by_ids),
+            ("count", count.map(|_| ())),
+            ("count since", count_since.map(|_| ())),
+            ("count range", count_range.map(|_| ())),
+        ] {
+            let unavailable = matches!(
+                outcome,
+                Err(StorageError::Backend(BackendError::Unavailable { .. }))
+            );
+            assert!(outcome.is_err(), "{read}, code {code}");
+            assert_eq!(unavailable, transient, "{read}, code {code}: {outcome:?}");
+        }
+    }
 }
 
 /// Runs a page write while one server command is held, and runs `during`

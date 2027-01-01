@@ -27,6 +27,9 @@ mod updated_since;
 #[path = "reindex/clear_interrupted.rs"]
 mod clear_interrupted;
 
+#[path = "reindex/resume_interrupted.rs"]
+mod resume_interrupted;
+
 use helios_persistence::backends::postgres::PostgresConfig;
 use helios_persistence::core::BackendKind;
 
@@ -2406,6 +2409,29 @@ mod postgres_integration {
         .await;
     }
 
+    /// See `index_pending_contract::publication_records_the_owed_rebuild` (#4342).
+    #[tokio::test]
+    async fn postgres_bulk_submit_publication_records_the_owed_rebuild() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        index_pending_contract::publication_records_the_owed_rebuild(
+            &create_backend().await,
+            &create_tenant("submit-publication-owes"),
+            true,
+        )
+        .await;
+    }
+
+    /// See `index_pending_contract::a_marker_without_types_is_cleared_unless_something_was_stored` (#4342).
+    #[tokio::test]
+    async fn postgres_bulk_submit_a_marker_without_types_is_cleared_unless_something_was_stored() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        index_pending_contract::a_marker_without_types_is_cleared_unless_something_was_stored(
+            &create_backend().await,
+            &create_tenant("submit-no-types"),
+        )
+        .await;
+    }
+
     /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
     #[tokio::test]
     async fn postgres_bulk_submit_finished_rebuild_clears_the_marker() {
@@ -2416,6 +2442,263 @@ mod postgres_integration {
             backend,
             registries,
             &create_tenant("submit-index-pending-ledger"),
+        )
+        .await;
+    }
+
+    /// See `index_pending_contract::checkpoint_is_owned_isolated_and_invalidated` (#4342).
+    #[tokio::test]
+    async fn postgres_bulk_submit_checkpoint_is_owned_isolated_and_invalidated() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        index_pending_contract::checkpoint_is_owned_isolated_and_invalidated(
+            &create_backend().await,
+            &create_tenant("submit-checkpoint"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_checkpoint_resumes_an_interrupted_rebuild() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_interrupted_rebuild_resumes(backend, registries).await;
+    }
+
+    /// A power cut takes the counters autovacuum decides by, so the rebuild a
+    /// restart resumes ends with an `ANALYZE` (#4342), as does one of whole types.
+    /// The one after a small submission analyzes only a table that has no
+    /// statistics or outgrew them: on a large one it costs more than the
+    /// submission. Its own database: every other test's rebuild analyzes the
+    /// shared tables.
+    #[tokio::test]
+    async fn postgres_reindex_ends_with_an_analyze_when_one_is_due() {
+        use helios_persistence::search::ReindexSource;
+
+        /// How often `resources` and `search_index` were analyzed by command.
+        async fn analyzed(backend: &PostgresBackend) -> [i64; 2] {
+            // A session reports its counters at most once a second.
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let client = backend.get_client().await.unwrap();
+            let mut counts = [0; 2];
+            for (count, table) in counts.iter_mut().zip(["resources", "search_index"]) {
+                *count = client
+                    .query_one(
+                        "SELECT analyze_count FROM pg_stat_user_tables WHERE relname = $1",
+                        &[&table],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+            }
+            counts
+        }
+
+        /// Writes both tables whole `times` times over, in new pages.
+        async fn grow(backend: &PostgresBackend, times: u32) {
+            let sql = format!(
+                "DO $$ BEGIN FOR i IN 1..{times} LOOP
+                     UPDATE resources SET tenant_id = tenant_id;
+                     UPDATE search_index SET tenant_id = tenant_id;
+                 END LOOP; END $$"
+            );
+            let client = backend.get_client().await.unwrap();
+            client.batch_execute(&sql).await.unwrap();
+        }
+
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(hfs1407_backend(false).await);
+        backend
+            .get_client()
+            .await
+            .unwrap()
+            .batch_execute(
+                "ALTER TABLE resources SET (autovacuum_enabled = false);
+                 ALTER TABLE search_index SET (autovacuum_enabled = false);",
+            )
+            .await
+            .unwrap();
+        let registries = backend.tenant_registries().clone();
+        let fresh = analyzed(&backend).await;
+
+        // No statistics yet. Whole types, resumed.
+        super::resume_interrupted::assert_interrupted_rebuild_resumes(
+            backend.clone(),
+            registries.clone(),
+        )
+        .await;
+        let resumed = analyzed(&backend).await;
+        assert!(
+            resumed[0] > fresh[0] && resumed[1] > fresh[1],
+            "{fresh:?} {resumed:?}"
+        );
+
+        // Far larger than when it was analyzed. Named resources: not once per
+        // group of manifests.
+        grow(&backend, 200).await;
+        super::resume_interrupted::assert_a_restart_repeats_only_the_manifests_under_way(
+            backend.clone(),
+            registries.clone(),
+        )
+        .await;
+        let named = analyzed(&backend).await;
+        // Twice if the driver ran out of work before the next manifest came.
+        for (named, resumed) in named.iter().zip(resumed) {
+            assert!((1..=2).contains(&(named - resumed)), "{resumed} {named}");
+        }
+
+        // Far larger again, but `VACUUM` and `CREATE INDEX` hide it: they bring
+        // `relpages` up to date and leave the statistics old.
+        grow(&backend, 200).await;
+        let client = backend.get_client().await.unwrap();
+        client
+            .batch_execute("VACUUM resources, search_index")
+            .await
+            .unwrap();
+        client
+            .batch_execute("CREATE INDEX hide_growth ON search_index (tenant_id)")
+            .await
+            .unwrap();
+        drop(client);
+        let mut before = named;
+        for (by_id, whole, live, expected) in [
+            (true, false, true, 0),
+            (false, false, true, 0),
+            (false, true, true, 1),
+            (true, false, false, 1),
+            (false, false, false, 1),
+        ] {
+            super::resume_interrupted::rebuild_one(&backend, &registries, by_id, whole, live).await;
+            let after = analyzed(&backend).await;
+            assert_eq!(
+                after,
+                before.map(|count| count + expected),
+                "by_id={by_id} whole={whole} live={live}"
+            );
+            before = after;
+        }
+        let named = before;
+
+        // The request timeout, which counts lock waits, does not apply. With
+        // search offloaded `search_index` is left alone.
+        let mut offloaded = PostgresBackend::new(PostgresConfig {
+            statement_timeout_ms: 300,
+            ..backend.config().clone()
+        })
+        .await
+        .unwrap();
+        offloaded.set_search_offloaded(true);
+        let mut client = backend.get_client().await.unwrap();
+        let holder = client.transaction().await.unwrap();
+        holder
+            .batch_execute("LOCK TABLE resources IN SHARE UPDATE EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let analyze = tokio::spawn(async move { offloaded.refresh_planner_statistics(true).await });
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        holder.rollback().await.unwrap();
+        drop(client);
+        analyze.await.unwrap();
+        assert_eq!(analyzed(&backend).await, [named[0] + 1, named[1]]);
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_checkpoint_survives_another_pending_manifest() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_another_pending_manifest_keeps_the_progress(
+            backend, registries,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_restart_repeats_only_the_manifests_under_way() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_a_restart_repeats_only_the_manifests_under_way(
+            backend, registries,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_finished_rebuild_is_not_repeated(backend, registries)
+            .await;
+    }
+
+    /// Its own database: the injected failure hits any `CREATE INDEX` in it.
+    #[tokio::test]
+    async fn postgres_reindex_retry_builds_the_indexes_the_first_run_could_not() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let (backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+        let before = search_index_definitions(&client).await;
+        // The rollback of the failed statement does not take the sequence back.
+        client
+            .batch_execute(
+                "CREATE SEQUENCE index_builds;
+                 CREATE FUNCTION fail_first_index_build() RETURNS event_trigger
+                 LANGUAGE plpgsql AS $$ BEGIN
+                     IF nextval('public.index_builds') = 1 THEN
+                         RAISE EXCEPTION 'injected index build failure';
+                     END IF;
+                 END $$;
+                 CREATE EVENT TRIGGER fail_first_index_build ON ddl_command_start
+                 WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION fail_first_index_build()",
+            )
+            .await
+            .unwrap();
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_a_failed_index_build_is_retried(
+            Arc::new(backend),
+            registries,
+        )
+        .await;
+        let builds: i64 = client
+            .query_one("SELECT last_value FROM index_builds", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(builds > 1, "the first run dropped and built indexes");
+        assert_eq!(deferred_index_rows(&client).await, 0);
+        assert_eq!(search_index_definitions(&client).await, before);
+    }
+
+    #[tokio::test]
+    async fn postgres_a_start_forces_the_statistics_once() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_a_start_forces_the_statistics_once(backend, registries)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn postgres_expired_submission_waits_for_its_owed_rebuild() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = create_backend().await;
+        for chunked in [false, true] {
+            super::resume_interrupted::assert_an_expired_submission_waits_for_its_rebuild(
+                &backend.clone().with_bulk_submit_chunked_purge(chunked),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_checkpoint_invalidated_while_counting_is_not_resumed() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_a_checkpoint_invalidated_while_counting_is_not_resumed(
+            backend, registries,
         )
         .await;
     }
@@ -6289,6 +6572,8 @@ mod postgres_integration {
          VALUES ($1, 'Patient', 'seed-p', 'es', 'create', NOW(), NOW(), 'boom')",
         "INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at) \
          VALUES ($1, 'Patient', NULL)",
+        "INSERT INTO search_reindex_checkpoints (tenant_id, run_id, scope, progress) \
+         VALUES ($1, 'seed-run', '{}'::jsonb, '{}')",
         "INSERT INTO bulk_export_jobs (id, tenant_id, level, request_json, transaction_time) \
          VALUES ($1 || '-job', $1, 'system', '{}', NOW())",
         "INSERT INTO bulk_export_progress (job_id, resource_type) VALUES ($1 || '-job', 'Patient')",
