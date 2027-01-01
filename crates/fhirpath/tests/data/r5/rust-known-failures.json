@@ -51,6 +51,41 @@
       "groupName": "documentFunctions",
       "testName": "testHasCoding11",
       "reason": "Static type checking: the test expects 'Patient.name.hasCoding(...)' to be rejected before evaluation because HumanName is neither a Coding nor a CodeableConcept. This engine has no element-type model for static checks, and at run time hasCoding() passes over items that aren't Codings or CodeableConcepts and returns false, as the Java engine does when evaluating. See #2245."
+    },
+    {
+      "groupName": "testEncodeDecode",
+      "testName": "testEncodeHexUtf8",
+      "reason": "Contradicts the specification: the test expects 'C3A9', but encode('hex') is defined as \"hexadecimal characters (base 16) in lowercase\" (https://github.com/HL7/FHIRPath, input/pages/index.md, encode). We return 'c3a9'. Removable when the upstream test expects lowercase."
+    },
+    {
+      "groupName": "LowBoundary",
+      "testName": "LowBoundaryDateDefault",
+      "reason": "Contradicts the specification: the test expects @2014-03-01 as a dateTime, but lowBoundary() \"returns the same type as the value in the input collection\" (https://github.com/HL7/FHIRPath, input/pages/index.md), so for a Date we return @2014-03-01 as a Date. The value is right, only the type differs. Removable when the upstream test expects a date."
+    },
+    {
+      "groupName": "LowBoundary",
+      "testName": "LowBoundaryDateYear",
+      "reason": "Contradicts the specification: the test expects @2014 as a dateTime, but lowBoundary() \"returns the same type as the value in the input collection\" (https://github.com/HL7/FHIRPath, input/pages/index.md), so for a Date we return @2014 as a Date. The value is right, only the type differs. Removable when the upstream test expects a date."
+    },
+    {
+      "groupName": "LowBoundary",
+      "testName": "LowBoundaryDateDay",
+      "reason": "Contradicts the specification: the test expects @2014-01-01 as a dateTime, but lowBoundary() \"returns the same type as the value in the input collection\" (https://github.com/HL7/FHIRPath, input/pages/index.md), so for a Date we return @2014-01-01 as a Date. The value is right, only the type differs. Removable when the upstream test expects a date."
+    },
+    {
+      "groupName": "HighBoundary",
+      "testName": "HighBoundaryDateDefault",
+      "reason": "Contradicts the specification: the test expects @2014-02-28 as a dateTime, but highBoundary() \"returns the same type as the value in the input collection\" (https://github.com/HL7/FHIRPath, input/pages/index.md), so for a Date we return @2014-02-28 as a Date. The value is right, only the type differs. Removable when the upstream test expects a date."
+    },
+    {
+      "groupName": "HighBoundary",
+      "testName": "HighBoundaryDateYear",
+      "reason": "Contradicts the specification: the test expects @2014 as a dateTime, but highBoundary() \"returns the same type as the value in the input collection\" (https://github.com/HL7/FHIRPath, input/pages/index.md), so for a Date we return @2014 as a Date. The value is right, only the type differs. Removable when the upstream test expects a date."
+    },
+    {
+      "groupName": "HighBoundary",
+      "testName": "HighBoundaryDateDay",
+      "reason": "Contradicts the specification: the test expects @2016-02-29 as a dateTime, but highBoundary() \"returns the same type as the value in the input collection\" (https://github.com/HL7/FHIRPath, input/pages/index.md), so for a Date we return @2016-02-29 as a Date. The value is right, only the type differs. Removable when the upstream test expects a date."
     }
   ]
 }

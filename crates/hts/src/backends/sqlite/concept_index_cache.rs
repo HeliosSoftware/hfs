@@ -181,6 +181,7 @@ mod tests {
         let entries = (0..codes)
             .map(|i| ImplicitConceptEntry {
                 system_url: "http://example.org/cs".into(),
+                version: None,
                 code: format!("code-{i}"),
                 display: Some(format!("display {i}")),
                 code_lower: format!("code-{i}"),

@@ -154,6 +154,17 @@ supplement that states another `caseSensitive` than its code system is a `400`.
 `$lookup` returns a property that a supplement adds with its own value type
 (`valueCode`, `valueBoolean`, `valueInteger`, …), not always `valueString`.
 
+A code system may reserve code spaces for user-defined codes
+(`codesystem-reservedCodeSpace`). A code in one is valid although the code
+system does not define it: `$lookup` answers 200 with the display a supplement
+gives it or a default (`User-assigned`), and `$validate-code` answers
+`result=true`; an `information` issue `Display_Name_Not_Fixed_use_Supplement`
+means the display sent was not checked, and is not an error. `$expand` lists
+only the reserved codes the value set lists, and marks an expansion that
+cannot list them all with the `valueset-unclosed` extension: show such an
+expansion as incomplete, and do not conclude from it that a code is not in
+the value set.
+
 ### 4.4 Compression, body limits, timeouts
 
 Supported request encodings: `gzip`, `deflate`, `br`, `zstd`. Unsupported →
@@ -165,7 +176,10 @@ can inject a request-scoped ceiling via the `X-TOO-COSTLY-THRESHOLD` header;
 the server clamps it to `HTS_MAX_EXPANSION_SIZE_CEILING` (default 100,000,
 never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
 (a `count` above the limit is lowered to it) but not for `hierarchical=true`,
-which returns the whole tree. A root batch (`POST /`) Bundle with more than
+which returns the whole tree. With `filter`, the codes it leaves are counted.
+On SQLite a page with a `filter` may lack `expansion.total` (not every match was
+read); `count=0` always returns it, and so does a value set made only of
+subtrees (`is-a`, `descendent-of`, `<< X`, `< X`). A root batch (`POST /`) Bundle with more than
 1000 entries is refused as a whole with 422 `too-costly` (fixed limit), not
 with per-entry outcomes; `$batch-validate-code` does the same past 1000
 `validation` parameters. Also 422 `too-costly`, all fixed: a root batch or

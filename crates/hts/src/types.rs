@@ -5,6 +5,7 @@
 //! `$translate`, and `$closure`.
 #![allow(dead_code)]
 
+use crate::error::HtsError;
 use serde::{Deserialize, Serialize};
 
 // ─── Shared helpers ────────────────────────────────────────────────────────────
@@ -159,6 +160,13 @@ pub struct ValidateCodeRequest {
     /// pinned versions. Mirrors `force-system-version` for value sets.
     #[serde(default)]
     pub default_value_set_versions: std::collections::HashMap<String, String>,
+    /// The CodeSystem supplements the request asks for (`useSupplement`), as
+    /// canonicals. A compose filter on a property that one of them declares
+    /// reads the supplement's values with the code system's. The supplements
+    /// a value set asks for (`valueset-supplement`) and the global ones are
+    /// found by the backend.
+    #[serde(default)]
+    pub use_supplements: Vec<String>,
 }
 
 /// One discrete concern detected during `$validate-code`. Multiple issues are
@@ -420,8 +428,8 @@ pub struct ExpandRequest {
     /// as [`Self::active_only`].
     #[serde(default)]
     pub exclude_not_for_ui: bool,
-    /// Server-side ceiling: if the expansion, after any text filter, exceeds this
-    /// value the backend returns `HtsError::ExpansionTooCostly`. `None` means no limit.
+    /// Server-side ceiling on the codes that `filter` leaves; see
+    /// [`Self::check_expansion_size`]. `None` means no limit.
     #[serde(skip)]
     pub max_expansion_size: Option<u32>,
     /// The server's configured expansion limit, which the per-request
@@ -480,6 +488,37 @@ pub struct ExpandRequest {
     /// pinned versions.
     #[serde(default)]
     pub default_value_set_versions: std::collections::HashMap<String, String>,
+    /// The CodeSystem supplements the request asks for (`useSupplement`), as
+    /// canonicals. A compose filter on a property that one of them declares
+    /// reads the supplement's values with the code system's. The supplements
+    /// a value set asks for (`valueset-supplement`) and the global ones are
+    /// found by the backend.
+    #[serde(default)]
+    pub use_supplements: Vec<String>,
+}
+
+impl ExpandRequest {
+    /// Refuses, with `HtsError::ExpansionTooCostly`, an answer that would return more
+    /// than `max_expansion_size` codes. `total` counts the codes that `filter`
+    /// leaves, before `count` and `offset`.
+    ///
+    /// A flat request with a `count` is not refused, because its answer is one
+    /// page. A `tree` ignores `count` and always is.
+    ///
+    /// Call this on every path that answers, cached results included: a cache
+    /// holds what earlier requests left, and those may have asked for a page.
+    pub(crate) fn check_expansion_size(&self, total: usize, tree: bool) -> Result<(), HtsError> {
+        match self.max_expansion_size {
+            Some(limit) if (tree || self.count.is_none()) && total as u64 > u64::from(limit) => {
+                Err(HtsError::expansion_too_costly(
+                    "ValueSet expansion",
+                    total,
+                    limit,
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Response from `ValueSet/$expand`.

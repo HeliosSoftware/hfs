@@ -423,6 +423,8 @@ Options:
                                    [env: HTS_EXPANSION_CACHE_BYTES=] [default: 1073741824]
       --max-expansion-size <N>     Max codes in a ValueSet expansion [env: HTS_MAX_EXPANSION_SIZE=]
                                    [default: 3500]
+      --max-compose-rows <N>       Max rows read to evaluate a ValueSet [env: HTS_MAX_COMPOSE_ROWS=]
+                                   [default: 3000000]
       --api-token <API_TOKEN>      Shared bearer token for the routes that change content
                                    [env: HTS_API_TOKEN]
   -h, --help                       Print help
@@ -448,8 +450,9 @@ Options:
 | `HTS_MAX_SEARCH_PAGE_BYTES` | 10485760 | Max size in bytes of the entries on one search page (`GET /CodeSystem`, `/ValueSet`, `/ConceptMap`). A page that would exceed it ends early, with fewer entries than `_count`, and carries a `next` link for the rest. A page always holds at least one entry, so a single resource larger than the limit is still returned, alone. |
 | `HTS_BATCH_SLOTS` | 16 | How many batches (`POST /` and `$batch-validate-code` together) may run at once, from 1 to 256. Another one waits up to 5 s and then gets `503`; at most 4 times this number wait, and any beyond that get `503` at once. Each running batch may hold 8 MiB of results. A batch counts until its answer is computed: an answer being sent, also up to 8 MiB, is held on top of those until the client has read it. |
 | `HTS_EXPANSION_CACHE_BYTES` | 1073741824 | Bytes of computed ValueSet expansions the PostgreSQL backend keeps in memory, so that another page or filter of the same expansion is not computed again. A code takes about 75 bytes (24 plus its code and display; systems and versions are stored once), so the default of 1 GiB holds about 14 million codes: several whole code systems of the size of SNOMED CT, or 10,000 codes for each of more than 1,400 composes. One expansion may take half of it; a larger one is not kept. Memory is only taken as expansions are computed. Once it is full, a new expansion evicts others at random and their next page is computed again, so lower it on a small host and raise it when many large ValueSets are paged at once. `0` keeps nothing. The SQLite backend ignores it. |
-| `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. With `filter`, only the codes the filter leaves are counted, on SQLite and PostgreSQL alike. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
+| `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. With a text `filter` the limit applies to the codes that it leaves. The answer does not depend on what earlier requests left in a cache. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). On SQLite a page of a text `filter` that matches very many codes may come without `expansion.total`, because the matches were not all read. No code is left out: later pages read further, and `count=0` returns the exact total. Value sets made only of subtrees (every `include` has one filter, `is-a`, `descendent-of`, `<< X` or `< X`) always have the total. A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
 | `HTS_MAX_EXPANSION_SIZE_CEILING` | 100000 | Largest value a request may set the limit to through the `X-TOO-COSTLY-THRESHOLD` header. The header lowers the limit for its own request or raises it up to this ceiling, never beyond. A ceiling below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`, with a warning at startup. The built-in web UI offers thresholds up to this value. |
+| `HTS_MAX_COMPOSE_ROWS` | 3000000 | Most rows one evaluation of a ValueSet may read across the `include`, `exclude` and `valueSet` clauses of its `compose`, with or without `count`. Past it the request returns HTTP 422 with issue code `too-costly`. See [Request Limits](#request-limits) for what counts. |
 | `HTS_BOOTSTRAP_DIR` | (none) | Directory of terminology files synchronized into the database on startup. The Docker image sets this to `/app/terminology-data`. |
 | `HTS_BOOTSTRAP_BATCH_SIZE` | 5000 | Concepts per import batch during bootstrap sync. Larger batches amortize per-batch transaction/bookkeeping overhead for big terminologies (SNOMED CT, LOINC) at the cost of peak memory. |
 | `HTS_IMPORT_LANGUAGES` | (all) | Comma-separated BCP-47 tags restricting which translation languages are imported from multilingual distributions (SNOMED RF2 descriptions, LOINC linguistic variants), e.g. `de,fr-FR`. Matching is BCP-47-aware and *best-tier*: a specific `es-ES` imports only `es-ES` (not the siblings `es-AR`/`es-MX`), while a bare `es` imports every `es-*`. English is always retained. Also available as `--languages` on `hts import`. Changing it re-triggers bootstrap imports of affected files. |
@@ -462,7 +465,9 @@ parameter name or a scalar parameter value is longer than 8192 bytes; a number
 counts with every digit it is written with. This limit is fixed. It applies to
 POST bodies and query strings, and to the strings and numbers inside a
 `valueCoding`, `valueCodeableConcept` or `part`. Inline resources (`valueSet`,
-`tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a VCL implicit
+`tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead (`tx-resource`
+CodeSystems also by count, see
+[Code systems sent with a request](#code-systems-sent-with-a-request)), and a VCL implicit
 ValueSet `url` has its own limit (see
 [Expand a VCL expression](#expand-a-vcl-expression)).
 
@@ -485,6 +490,7 @@ as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 | `valueSet[]` references of one such entry | 64 | the same |
 | Code systems looked up to infer the system of a code | 64 | `ValueSet/$validate-code` with `inferSystem=true` and no `system`, over the value set and the value sets it imports, stored ones included. Code systems the request supplies are not counted |
 | Codes of a value set definition that are checked against their code system | 5,000, in 16 code system versions; 10 are reported | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest is not checked, so an unknown code beyond it is not reported. The codes of a code system are looked up together, in any case when it is not case sensitive; a code that lookup does not find is confirmed on its own (a code system with a grammar, such as UCUM, accepts codes it does not list), and the check ends after 20 such confirmations. A code system with more than 16 reserved code spaces is not checked |
+| Listed codes of code systems that reserve code spaces | 20,000 matched against the spaces; 10,000 in a space | `ValueSet/$expand`: `422` `too-costly`. A code system that reserves nothing does not count. See [reserved code spaces](#reserved-code-spaces) |
 | `valueset-expansion-parameter` extensions of one compose, and supplements it asks for with `useSupplement` | 64, and 32 | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest are ignored. The `valueset-supplement` extensions of a value set are all honoured |
 | Codes whose designations are read for a text `filter` in a language that is not the code system's own | 10,000, or `HTS_MAX_EXPANSION_SIZE` if that is less | `ValueSet/$expand`. Not a refusal: a larger value set is searched in the code system's own language |
 | Imported value sets read to find the supplements they ask for | 16, four levels deep; 32 supplements | `ValueSet/$expand`, `ValueSet/$validate-code`, for a value set that imports others. Not a refusal: a supplement that only an import beyond it asks for is not used |
@@ -741,9 +747,13 @@ by a `valueset-supplement` extension, it refuses the request.
 A `tx-resource` that travels with the request and is not named is ignored.
 A reference `url|version` selects that version; a reference without a version
 matches every stored version of the URL, so one refused version of a canonical
-refuses requests that do not pin another. HTS reads `tx-resource` ValueSets
-only, but it refuses a named `tx-resource` CodeSystem or ConceptMap all the
+refuses requests that do not pin another. HTS uses `tx-resource` ValueSets
+and CodeSystems (see
+[Code systems sent with a request](#code-systems-sent-with-a-request)); it
+does not read a `tx-resource` ConceptMap, but it refuses a named one all the
 same: answering from the stored copy would ignore what the client supplied.
+A `tx-resource` CodeSystem that a request reaches only through a stored
+ValueSet is refused as well.
 
 Storing is not use. `POST`, `PUT`, `POST /import`, `hts import` and the
 bootstrap sync accept these resources, and read, version read and search
@@ -1017,9 +1027,11 @@ before responding, so `$subsumes` and `is-a` filters see the new hierarchy
 immediately. For a large CodeSystem loaded as a series of chunked bundles that
 rebuild is O(n²) across the load, so pass `?defer_closure=true` on every chunk
 except the last, and `?finalize=true` on the **last** chunk. Deferred chunks
-leave the system with hierarchy edges but no closure until it is finalized (or
-the server restarts), during which `$subsumes` answers `not-subsumed`. The
-finalizing response includes `closures_rebuilt`, also when it is a `207`.
+leave the system with an outdated closure, or none, until it is finalized (or
+the server restarts). Meanwhile `$expand` and `$validate-code` read the hierarchy
+edges instead: they miss no codes, but large subtrees take longer. `$subsumes`
+does so on PostgreSQL only; on SQLite it answers `not-subsumed` for pairs that the
+closure lacks. The finalizing response includes `closures_rebuilt`, also when it is a `207`.
 
 ```bash
 curl -X POST "http://localhost:8090/import?finalize=true" \
@@ -1225,6 +1237,12 @@ the server's default (the newest release it has).
 - A code with no version that is not in the value set is looked up in the
   version the value set takes its codes of that system from, when that is one
   version; `Unknown_Code_in_Version` then names that version.
+- `CodeSystem/$validate-code` of a `code` the code system does not have
+  returns the `version` parameter only when the request named a version
+  (`version`, `systemVersion`, or a `system-version` or
+  `force-system-version` pin for the code system). `version` says which
+  version the code is a code of, and the code is in none; the version that
+  was looked in is in the `Unknown_Code_in_Version` message.
 
 ### CodeSystem supplements
 
@@ -1280,9 +1298,169 @@ is not added when the language only comes from the `Accept-Language` header.
 warning is added only when none of the listed languages has a display, and
 never when the list holds the wildcard `*`.
 
-Not supported: supplements passed in `tx-resource`, compose filters on a
-property that only a supplement defines, and `extension-codes` supplements
-(codes in a code system's reserved code space).
+A supplement sent with the request as `tx-resource` is used like a stored
+one: its displays, designations, properties and concept extensions (see
+[Code systems sent with a request](#code-systems-sent-with-a-request)).
+
+#### Compose filters on a supplement's properties
+
+A supplement can give concepts values for properties, including properties
+the code system itself does not have. A `compose.include.filter` (or
+`exclude.filter`) reads those values together with the code system's own when
+all of this holds:
+
+- The supplement declares the property (`CodeSystem.property`). Values of a
+  property the supplement does not declare are returned by `$lookup` but are
+  not read by filters.
+- The supplement is in use where the filter is evaluated: it is global, the
+  request names it with `useSupplement`, or the value set that holds the
+  filter, or a value set that imports that one, names it with
+  `valueset-supplement`. What a value set asks for applies to it and to the
+  value sets it imports, not to a value set that imports it.
+- The supplement applies to the version of the code system the clause uses.
+- The filter's `op` is `=`, `in`, `not-in`, `!=`, `exists` or `regex`, and the
+  property is not `concept`/`code` nor one with a built-in meaning (`status`,
+  `inactive`, `notSelectable`, `deprecated`...): those are read from the code
+  system alone.
+
+`=`, `in`, `exists` = `true` and `regex` then select a concept when the code
+system or a supplement has a matching value; `!=`, `not-in` and `exists` =
+`false` leave out a concept for which a supplement has one. `$expand` and
+`$validate-code` agree, on both backends.
+
+Cost: a server on which no stored supplement declares a property does none of
+this, and runs no extra statement beyond the one that finds that out.
+Otherwise the list of such supplements is read on the first value set request
+after terminology content is written, and kept in memory until the next write:
+one statement, plus one for each different code system supplemented by a
+supplement that states `caseSensitive`. A filter that reads supplements costs
+six to eight statements more than the same filter on a code system property
+(what the value sets on the way ask for, the supplement's codes, their
+spelling, the concepts, and the work the larger answer needs); a filter on any
+other property costs nothing more. The codes a supplement selects count
+towards `HTS_MAX_COMPOSE_ROWS` like the rows read from the code system.
+
+Bounds, the same on both stores (`too-costly`, 422, beyond them): the
+supplements may select at most 100,000 different codes for one filter; a
+`regex` filter matches every value the supplements have for the property, so
+there the bound is on the values read, 100,000, whatever number of them
+match. At most 4,096 supplements that declare properties are tracked (the
+rest are not read for filters; a warning is logged). One request may also
+spend at most 5,000 reads on evaluating imported value sets again for other
+selections of supplements; see [Request Limits](#request-limits).
+
+Expansions the server keeps: an expansion that a supplement contributed to
+depends on who asked for the supplement, so it is never written to the
+database, and the persisted expansion of the value set is not read for it. On
+SQLite it is computed for each request (the in-process and persisted caches of
+expansions of inline value sets are not used for it either). On PostgreSQL the
+process keeps it in memory like any other expansion, under a key that holds
+the request's `useSupplement` and what an inline value set asks for itself, and
+answers later `$expand` requests from there until the next terminology write.
+Writing or deleting a supplement that declares properties, or writing it
+without them, drops every persisted expansion, so that one computed before the
+supplement existed, or before an older version of it took over again, is not
+served afterwards (not when the supplement is stored exactly
+as it is written again, as on a periodic re-import or an identical `PUT`;
+`meta.versionId` and `meta.lastUpdated` are not compared). Value
+sets whose filters read no supplement keep their stored expansions and fast
+paths.
+
+A code in a reserved code space (below) is never selected by a filter, on a
+supplement's property or on the code system's: it has no properties.
+
+Not supported: supplements passed in `tx-resource`. Their properties are not read by
+filters, on stored and supplied code systems alike; where the server has stored another
+version of such a supplement, filters read that one. `used-supplement` in an expansion
+names the supplements in use for displays, designations and properties, and does not say
+that a filter read one. A code system passed in `tx-resource` is filtered with the stored
+supplements in use like a stored one.
+
+### Reserved code spaces
+
+A code system can reserve part of its code space for users to define their
+own codes, with the
+[`codesystem-reservedCodeSpace`](http://hl7.org/fhir/StructureDefinition/codesystem-reservedCodeSpace)
+extension: its `reservedCodeSpace` part is a regular expression, and its
+optional `default-display` part a display for the codes that match. A code is
+in the space when the expression matches all of it (`X.+` reserves `X1`, not
+`X` and not `AX1`), in any case when the code system is not case sensitive.
+
+A code in a reserved code space is a valid code of the code system, whether
+or not anything defines it:
+
+- **Display.** A supplement in use may define the code (a concept with a
+  `display`); such supplements usually have `content=supplement` and the
+  type `extension-codes`. The display is that of a global supplement if one
+  defines the code, else that of a referenced supplement, else the
+  `default-display` of the space, or `User-assigned` when the space has none.
+- **`$lookup`** returns the code (200, where a code the code system does not
+  define is a 404) with that display, `inactive = false`, and the
+  designations of the supplements in use. Not with `date`: a lookup as of a
+  date is about what the code system defined then.
+- **`$validate-code`** answers `result=true`. What a `display` that differs
+  amounts to depends on what defines the code:
+
+  | The code is defined by | A different display is |
+  |------------------------|------------------------|
+  | nothing (default display, a placeholder) | accepted; an `information` issue `Display_Name_Not_Fixed_use_Supplement` says it was not checked |
+  | a referenced supplement | a `warning`, `result=true` |
+  | a global supplement | an `error`, `result=false` (a `warning` with `lenient-display-validation`) |
+
+- **In a value set**, the code is a member of an include of all of its code
+  system and of an include that lists it, also through imported value sets,
+  less what an `exclude` takes away the same way. A filter never selects a
+  reserved code, not even `concept in`: the code has no properties and no
+  place in a hierarchy. A reserved code that is not in the value set is
+  reported as not in the value set, and no longer as an unknown code.
+- **`$expand`** lists the reserved codes the value set lists, after the codes
+  the code system defines (they count in `total`, and `offset`/`count` page
+  over them; the text `filter` looks at their code and display). When the
+  value set holds reserved codes it does not list (an include of all of the
+  code system), the expansion cannot be complete and carries the
+  `valueset-unclosed` extension with a `valueset-unclosed-reason`. A value
+  set that only uses filters is closed. A page (`offset`/`count`) holds the
+  same codes, in the same order and with the same `total`, as that part of
+  the whole expansion: a value set that lists codes of a code system with
+  reserved code spaces is not paged by the short cut for value sets that
+  only list codes, so a listed code that is neither defined nor reserved is
+  left out of a page as it is left out of the whole expansion. The same
+  holds with a text `filter`, on both stores.
+
+Limits: a code system has at most 16 code spaces, an expression is at most
+512 characters (and must compile within the size limit of the linear-time
+`regex` engine, so no look-around or back-references), and a code longer than
+128 bytes is in no space. With these limits, matching one code against the
+16 most expensive spaces that can be written takes about a millisecond
+(0.6 ms measured). What bounds a request is the number of codes it matches:
+the unknown-code check looks at 5,000 codes of a value set definition, and
+`$expand` matches at most 20,000 listed codes of code systems that reserve
+code spaces, in a space or not, and refuses a value set that lists more
+(422 `too-costly`). That is about 15 s of matching for the worst spaces and
+codes that can be stored; with ordinary expressions it is milliseconds.
+Matching also stops within 16 codes once the request has timed out (408) or
+the client has gone. A code system that reserves nothing is matched against
+nothing and has no such limit. A space that cannot be used is ignored
+with a warning in the log; the others still apply. To decide membership the
+definition of the value set is read with the value sets it imports, at most
+32 of them and 16 deep: beyond that, or when an import is missing, a reserved
+code is treated as any code the code system does not define. `$expand`
+refuses (422 `too-costly`) a value set that lists more than 10,000 codes in
+reserved code spaces.
+
+A reserved code space is a statement that every code that matches is a valid
+code. A broad expression therefore turns off the detection of unknown codes
+for that code system: with `.*` or `.+` no code of the code system is ever
+reported as unknown, by `$validate-code`, by `$lookup`, or by the check of
+the codes a value set definition lists. Reserve the narrowest space that
+holds the codes users will define (`X.+`, `99[0-9]{3}`).
+
+Not covered: `$subsumes`, `$translate`, and compose filters, for which a
+reserved code is still a code the code system does not define; and a value
+set that is answered from its stored `expansion` (it has the codes its
+expansion lists). `$validate-code` against a value set passed inline
+(`valueSet`) or as a `tx-resource` uses global supplements for a reserved
+code, not the ones the request refers to.
 
 ### Code systems that are not case sensitive
 
@@ -1520,7 +1698,9 @@ declarations, on both storage backends:
 `exists` also works on any other property stored for the concepts.
 `ValueSet/$validate-code` applies the same rules. A deprecated code stays
 valid: the answer has a `DEPRECATED_CONCEPT_FOUND` warning and no `inactive`
-parameter, and `status` = `deprecated` when that is the concept's status as
+parameter (for a concept deprecated by its `structuredefinition-standards-status`
+extension and validated as a `coding`, the warning's `expression` is `Coding`,
+as for an inactive code), and `status` = `deprecated` when that is the concept's status as
 the expansion reports it (not when the concept states another status, or is
 inactive by its `inactive` flag as well).
 
@@ -1571,8 +1751,8 @@ both storage backends:
 
 `ValueSet/$validate-code` uses the same rule, and checks only what decides membership (not
 the language, designations, properties or supplements). The display and the inactive status
-come from the code system when the server has it, else from the stored expansion. A code
-system that the request supplies as a `tx-resource` is not reported as unknown.
+come from the code system when the server has it (stored, or supplied with the request as a
+`tx-resource`), else from the stored expansion.
 
 A ValueSet that imports such a value set (`compose.include[].valueSet`) is expanded from the
 imported stored expansions as a flat list, with `used-valueset` for each import: the codes
@@ -1595,8 +1775,127 @@ What one request reads and holds for this is bounded:
   100,000 codes together, each import counted once. Above that the request is refused as
   `too-costly`.
 
-A `CodeSystem` supplied as a `tx-resource` is not expanded from: a compose over a code system
-that is only supplied that way counts as one that cannot be used.
+A `CodeSystem` supplied as a `tx-resource` counts as one the server has: a compose over it can
+be used, and is expanded in place of the stored expansion (see
+[Code systems sent with a request](#code-systems-sent-with-a-request)).
+
+### Code systems sent with a request
+
+`TerminologyCapabilities` advertises `CodeSystemAsParameter`: a request may carry the code
+systems it wants used as `tx-resource` parameters, without storing them. `$expand`,
+`$validate-code` (CodeSystem and ValueSet), `$lookup`, `$subsumes` and
+`$batch-validate-code` use them, on SQLite and PostgreSQL alike, for value sets that are sent
+inline, sent as `tx-resource` or stored, and through the value sets those import. In a batch
+(`POST /`) each entry carries its own; in `$batch-validate-code` they are the `tx-resource`
+parameters of the batch, for all its validations.
+
+```bash
+curl -X POST http://localhost:8090/ValueSet/\$expand \
+  -H "Content-Type: application/fhir+json" \
+  -d '{"resourceType": "Parameters", "parameter": [
+        {"name": "valueSet", "resource": {"resourceType": "ValueSet", "status": "active",
+          "compose": {"include": [{"system": "http://example.org/cs"}]}}},
+        {"name": "tx-resource", "resource": {"resourceType": "CodeSystem",
+          "url": "http://example.org/cs", "version": "1.0.0", "content": "complete",
+          "concept": [{"code": "a", "display": "Alpha"}]}}]}'
+```
+
+What a reference resolves to — the store answers for what it holds, and the request adds to
+it:
+
+- A supplied code system whose url **and** version the server has stored is not used: the
+  stored one answers, as if it had not been sent, whether or not the two say the same. A
+  request cannot redefine stored content, and a client that sends what the server already
+  has gets the stored answers. (The tx-ecosystem IG lets a server reject a request that
+  redefines a url and version; HTS does not reject it, because clients routinely send
+  copies that differ only in representation.)
+- `url|version` is otherwise the supplied code system with that url and version.
+- `url` alone is the highest version the request supplies for that url and the server has
+  not stored (the first on a tie), else what the store resolves it to. A stored version
+  that is higher does not win over a version the request adds. The same goes for a version
+  with a wildcard or a prefix (`1.x`, `1.0`): among the supplied versions it matches the
+  highest is used, also when the server has stored a higher one that matches.
+- One url and version supplied twice must be the same content; a request that uses a code
+  system supplied twice with different content is refused (`400`).
+- A supplement is resolved the same way: the version `useSupplement` names if the request
+  supplies it, else the highest version supplied, and it is used unless the server has
+  stored that supplement url and version. A supplied supplement that is used stands in
+  for the stored versions of its url for the request; it is not merged with them.
+- An instance operation (`/CodeSystem/{id}/$lookup`, …) addresses the stored resource.
+
+Nothing is stored and nothing is remembered: the expansions the database computes for the
+stored part are not written to its table of kept expansions either. The request is answered on response caches of
+its own, which are dropped with it, so an answer computed from a supplied resource is never
+served to another request, and a later request that supplies nothing gets exactly what it
+got before. Requests that supply no code system are not affected at all: they take the same
+path, run the same statements and use the same caches as before.
+
+A value set that mixes supplied and stored code systems is one expansion: the clauses on
+stored code systems are expanded by the database as a single value set (so a large stored
+code system is still paged there), the clauses on supplied code systems in memory, and
+`total`, `count` and `offset` cover both. The codes selected in memory before the first
+stored clause come first, then the stored part, then the rest. Codes of a stored code system
+that arrive through an imported value set which itself needs a supplied code system are
+listed flat in a hierarchical expansion. `exclude` applies to the result of all the includes
+together: it takes a code out whether the code came from the database, from a supplied code
+system or through an imported value set.
+
+A value set that needs a supplied code system is evaluated once for the request, however many
+clauses import it, and its definition is read once and shared by all the codes validated against
+it, without the expansion and the narrative it may carry. (When one of its filters can read the
+[properties of a supplement](#compose-filters-on-a-supplements-properties), it is evaluated once
+for each different set of such supplements that the value sets importing it ask for.) Value sets
+that import each other are refused as the stored ones are (`422`, `Cyclic reference detected
+between ValueSets`), and so is a chain of more than 8 imports that leads to a supplied code
+system (`too-costly`).
+
+Limits, all fixed. A request that exceeds one is refused as `too-costly` (HTTP 422):
+
+| What | Limit |
+|---|---|
+| `tx-resource` CodeSystems (supplements included) in one request | 256 |
+| Concepts in all of them together, at any nesting level | 100,000 |
+| Concept properties in all of them together | 200,000 |
+| Concept designations in all of them together | 200,000 |
+| Concept visits spent answering from them (filters, hierarchy steps, codes listed; every mention of a value set in a compose counts as 100, whatever it brings in) | 2,000,000 |
+| JSON values of the value set definitions, and codes of the value sets evaluated, kept until the request is answered | 1,000,000 |
+| Reads of the store made on their behalf (which versions of a supplied url it holds, reading stored value sets, expanding the stored part) | 64 |
+| Requests that supply more than 10,000 concepts, properties and designations together, answered at once | 4 |
+
+The last one is not refused as `too-costly`: a fifth such request waits up to 5 seconds for one
+of the four to finish and is then answered `503` with `Retry-After: 5` and an OperationOutcome
+`throttled`. What a request supplies is copied into memory for the time of the request (about
+as much again as reading its body takes), so the large ones are held a few at a time.
+
+The bytes are bounded by `HTS_MAX_BODY_SIZE`, the nesting depth of concepts by the JSON
+parser (127 levels of JSON, about 60 of concepts), and the size of an expansion by
+`HTS_MAX_EXPANSION_SIZE` as for stored code systems. No transitive closure is built for a
+supplied code system: `is-a`, `descendent-of`, `generalizes` and `$subsumes` walk its edges,
+each concept once. The work is done on threads that serve no other request, and ends when the
+client goes away.
+
+`ValueSet/$validate-code` against a **stored** value set (addressed by `url` or id) that uses a
+supplied code system follows the rules it follows when the code system is stored: the
+version of a coding, `system-version`, `force-system-version`, `check-system-version`,
+`abstract`, `activeOnly`, `inferSystem` and every coding of a `codeableConcept` count, and the
+answer is worded the same. A value set (or a request) that pins a version the server has
+stored is answered from the store. The value set is not expanded into an answer, so
+`HTS_MAX_EXPANSION_SIZE` does not apply, and `$batch-validate-code` evaluates it once for all
+its codes. A value set sent **inline** (`valueSet`) or as a `tx-resource` keeps the path such
+value sets have without supplied code systems: it is expanded and the code looked for in the
+expansion, with fewer checks (the version of a coding and the version parameters among them).
+That expansion is made once for all the codes of a batch that name the same value set.
+Where an exact `$validate-code` answer matters, store the value set.
+
+Not supported for a supplied code system: `$translate` (a ConceptMap target is checked
+against stored code systems only), ECL `constraint` filters, SNOMED CT expressions, the
+cross-version designation fallback of `$lookup`, the `date` parameter (it still selects among
+stored value sets), its reserved code spaces (the expressions of a `codesystem-reservedCodeSpace` extension in a supplied code
+system are not run: only stored code systems reserve code spaces), and a `codeSystem`
+parameter (only `tx-resource` is read). A compose filter with an operator the server does
+not evaluate for a supplied code system, `constraint` included, is refused, not silently
+empty. `$closure` keeps
+its own use of `tx-resource` (see [Concept Hierarchy](#concept-hierarchy)).
 
 ### Expand a VCL expression
 
@@ -1615,7 +1914,21 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 - `(system)<<code` (hierarchy operator without a property) is accepted as `concept<<code`.
 - Supported: `*`, `=`, `<<`, `~<<`, `<`, `<!`, `>>`, `/` (regex), `^{a,b}` / `~^{a,b}`, `^(valueSet)`, `;` `,` `-`, grouping. Parsed but answered with 501: `!!<`, `?`, `.` (of), `^{filter…}`, `prop^URI`.
 - Malformed VCL returns 400 with an `OperationOutcome` naming the 1-based position.
-- Limits: 64 KiB expression (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels; `$validate-code` over very large sets returns 422 `too-costly`.
+- Limits on the expression: 64 KiB (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels, a 2048-byte code system URI.
+- Limits on the ValueSet it produces (400 beyond): 1000 `include` plus `exclude` entries, 64 `contained` groups, 256 `valueSet` references. An intersection (`,`) is flattened into `include` entries while that stays within 64 entries and 64 filters plus `^(valueSet)` each; otherwise its operands are evaluated through `contained` groups. Operands without a code system then take the only one the others name, provided one of those operands lies wholly in it (`(system)a;^(valueSet)` does not); otherwise the answer is 400.
+- `$validate-code` over very large sets returns 422 `too-costly`.
+
+### Request Limits
+
+These apply to any `compose`, whether it comes from VCL, an inline ValueSet or a stored one:
+
+- Evaluating one ValueSet may read at most `HTS_MAX_COMPOSE_ROWS` rows (default 3,000,000) across its `include`, `exclude` and referenced value sets; beyond that the answer is 422 `too-costly`, with or without `count`. The set read for each `filter` counts, not only what is left once all of them are combined, and a clause that matches nothing counts as one row.
+- A value set referenced several times in one evaluation is read, and counted, once. The one exception: when a filter in it, or in a value set it imports, is on a property that a stored supplement declares, it is evaluated once for each different selection of such supplements asked for where it is referenced. The rows its later uses add are held to the same number separately.
+- Those selections can multiply with each level of imports, so one request may spend at most 5,000 reads on evaluating value sets again for another selection; beyond that the answer is 422 `too-costly`. Each repeated evaluation counts as one read, and so does each set read for it (for a `filter`, a clause or a reference), however few rows it has. The first evaluation of a value set does not count, nor does the reuse of one. The bound is fixed: `HTS_MAX_COMPOSE_ROWS` does not change it. A request past it needs value sets that ask for fewer different supplements. For a value set that uses a code system supplied with the request, the value sets it imports may be evaluated separately; a value set that several of those evaluations read then counts as evaluated again from the second one on.
+- `$validate-code` and `$batch-validate-code` may evaluate several value sets for one request. Together they may read 10 times `HTS_MAX_COMPOSE_ROWS`. A stored ValueSet that several of them use is loaded and counted once per request, as long as those kept for the request hold at most `HTS_MAX_COMPOSE_ROWS` rows together.
+- `$batch-validate-code` evaluates the ValueSet of the batch once for all the items that use it. When that is too costly, each of those items reports it (issue code `too-costly`); an item with a `url` or `valueSet` of its own is still answered, until the total above is spent.
+
+On PostgreSQL evaluated value sets are kept in memory, so that later pages and text filters over the same set do not evaluate it again. `HTS_EXPANSION_CACHE_BYTES` bounds that memory, and one set may take half of it; `HTS_MAX_COMPOSE_ROWS` does not change it. All callers share this memory: one that expands many or large sets can displace the sets of others, whose next request is then slower but gets the same answer. A text `filter` over a flat set of more than 10,000 codes, kept or not, runs in one of 8 slots of its own; one that finds no free slot within 5 seconds is answered 503 with `Retry-After`. The filter of a tree runs in the slot of its expansion instead.
 
 #### What an expansion counts
 

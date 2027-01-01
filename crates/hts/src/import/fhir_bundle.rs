@@ -161,7 +161,14 @@ fn write_parsed_bundle(
              WHERE s.url = ?1)",
             [url], |row| row.get::<_, bool>(0),
         ).map_err(|error| HtsError::StorageError(error.to_string()))?;
-        match write_code_system(conn, cs, stats, parsed.fresh_load, parsed.defer_closure) {
+        match write_code_system(
+            conn,
+            cs,
+            stats,
+            parsed.fresh_load,
+            parsed.defer_closure,
+            false,
+        ) {
             Ok(()) if needs_closure => {
                 systems_needing_closure.push((cs.url.clone(), cs.version.clone()))
             }
@@ -214,6 +221,56 @@ fn write_parsed_bundle(
 
 // ── CodeSystem write ──────────────────────────────────────────────────────────
 
+/// True when `cs` is a supplement that declares properties and is stored as
+/// `resource_json`, which is what it is written as now (a periodic re-import,
+/// an identical `PUT`): the write then changes nothing a stored expansion
+/// could depend on. The version id and time that a REST write is given are
+/// not content. One statement, for such supplements only.
+#[cfg(feature = "sqlite")]
+fn supplement_stored_as(
+    conn: &Connection,
+    cs: &ParsedCodeSystem,
+    resource_json: &str,
+) -> Result<bool, HtsError> {
+    if !crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT json_remove(resource_json, '$.meta.versionId', '$.meta.lastUpdated') \
+                  = json_remove(?3, '$.meta.versionId', '$.meta.lastUpdated') \
+             FROM code_systems \
+             WHERE url = ?1 AND COALESCE(version, '') = COALESCE(?2, '')",
+            rusqlite::params![cs.url, cs.version, resource_json],
+            |row| row.get::<_, Option<bool>>(0),
+        )
+        .optional()
+        .map_err(|e| HtsError::StorageError(e.to_string()))?
+        .flatten()
+        .unwrap_or(false))
+}
+
+/// True when a stored row that `condition` (over `params`) selects is a
+/// supplement that declares properties; the same test as
+/// [`crate::backends::supplement_filters::declares_properties`].
+#[cfg(feature = "sqlite")]
+fn stored_supplement_declares_properties(
+    conn: &Connection,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> Result<bool, HtsError> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM code_systems WHERE {condition} \
+                 AND content = 'supplement' \
+                 AND json_array_length(resource_json, '$.property') > 0)"
+        ),
+        params,
+        |row| row.get(0),
+    )
+    .map_err(|e| HtsError::StorageError(e.to_string()))
+}
+
 #[cfg(feature = "sqlite")]
 fn write_code_system(
     conn: &Connection,
@@ -228,6 +285,9 @@ fn write_code_system(
     // already has is kept and marked stale instead of dropped. See
     // [`ParsedBundle::defer_closure`].
     defer_closure: bool,
+    // `true` when the caller has just deleted the row this write replaces and
+    // [`supplement_stored_as`] was true for it.
+    replaces_same_supplement: bool,
 ) -> Result<(), HtsError> {
     let now = utc_now();
 
@@ -293,6 +353,18 @@ fn write_code_system(
     stored_resource["id"] = serde_json::Value::String(public_id);
     let resource_json = serde_json::to_string(&stored_resource)
         .map_err(|error| HtsError::StorageError(error.to_string()))?;
+    // Asked before the row is written. A supplement that stops declaring
+    // properties counts too: an older version of it may take over.
+    let drops_expansions =
+        if crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+            !replaces_same_supplement && !supplement_stored_as(conn, cs, &resource_json)?
+        } else {
+            stored_supplement_declares_properties(
+                conn,
+                "url = ?1 AND COALESCE(version, '') = COALESCE(?2, '')",
+                rusqlite::params![cs.url, cs.version],
+            )?
+        };
 
     // Upsert keyed on (url, version): a re-import of the same version updates
     // the existing row rather than creating a new one or wiping sibling
@@ -494,9 +566,10 @@ fn write_code_system(
 
     // A plain write drops the closure; the caller rebuilds it as soon as the
     // transaction commits. A deferred (chunked) write keeps the closure the
-    // system already has and marks it stale: readers keep answering from it
-    // until the load's finalize or the next startup rebuilds it, instead of
-    // answering not-subsumed for every pair while the load is in flight.
+    // system already has and marks it stale until the load's finalize or the
+    // next startup rebuilds it. `$subsumes` keeps answering from it, instead of
+    // not-subsumed for every pair while the load is in flight; `$expand` and
+    // `$validate-code` read the hierarchy edges.
     if defer_closure {
         // Not ignored: a kept closure with no marker would never be rebuilt.
         conn.execute(
@@ -545,6 +618,9 @@ fn write_code_system(
     );
 
     invalidate_expansion_cache_for_system(conn, &cs.url)?;
+    if drops_expansions {
+        invalidate_expansions_for_property_supplement(conn)?;
+    }
 
     // The process-wide URL→system_id cache may have memoised a now-stale row
     // (e.g. an empty stub that this import is about to replace, or a
@@ -1135,6 +1211,41 @@ pub(crate) fn invalidate_expansion_cache_for_system(
     Ok(())
 }
 
+/// Drop the stored expansions a supplement that declares properties may have
+/// made incomplete.
+///
+/// Compose filters read the property values of the supplements in use
+/// (`backends::supplement_filters`). An expansion that such a filter
+/// contributed to is never stored, so none holds what a supplement gave. But
+/// one stored before a supplement was written may lack the codes its values
+/// now select, in a value set of the supplemented code system or in any
+/// value set that imports one, and the rows do not say which. The same goes
+/// for removing a supplement, or its properties: another one that was not
+/// read before, such as an older version of it, may take its place. All
+/// stored expansions go; they are a cache.
+/// (`?fhir_vs` expansions have no property filters and stay.)
+#[cfg(feature = "sqlite")]
+pub(crate) fn invalidate_expansions_for_property_supplement(
+    conn: &Connection,
+) -> Result<(), HtsError> {
+    let storage = |error: rusqlite::Error| HtsError::StorageError(error.to_string());
+    conn.execute("DELETE FROM value_set_expansions", [])
+        .map_err(storage)?;
+    for table in ["implicit_expansion_fts", "implicit_expansion_word_fts"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE url LIKE 'inline-compose:%'"),
+            [],
+        )
+        .map_err(storage)?;
+    }
+    conn.execute(
+        "DELETE FROM implicit_expansion_cache WHERE url LIKE 'inline-compose:%'",
+        [],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
 /// Delete one CodeSystem and its child rows by public logical ID.
 #[cfg(feature = "sqlite")]
 pub(crate) fn delete_code_system(conn: &Connection, id: &str) -> Result<(), HtsError> {
@@ -1279,12 +1390,18 @@ pub(crate) fn write_resource_in_transaction(
             ));
         }
     }
+    // Asked before the row is deleted. A write holds one resource.
+    let mut replaces_same_supplement = false;
     if let Some(id) = replace_id {
-        delete_resource_in_transaction(conn, kind, id)?;
+        if let [cs] = parsed.code_systems.as_slice() {
+            replaces_same_supplement =
+                supplement_stored_as(conn, cs, &cs.resource_json.to_string())?;
+        }
+        delete_resource_in_transaction(conn, kind, id, replaces_same_supplement)?;
     }
     let mut stats = ImportStats::default();
     for cs in &parsed.code_systems {
-        write_code_system(conn, cs, &mut stats, false, false)?;
+        write_code_system(conn, cs, &mut stats, false, false, replaces_same_supplement)?;
         let sid: String = conn
             .query_row(
                 "SELECT id FROM code_systems WHERE url = ?1 AND \
@@ -1324,16 +1441,29 @@ pub(crate) fn write_resource_in_transaction(
 }
 
 /// Delete exactly one identity, including derived data, in the caller's transaction.
+/// `rewrites_same_supplement` is true when the caller writes the supplement
+/// again as it is stored, which leaves the stored expansions right.
 #[cfg(feature = "sqlite")]
 pub(crate) fn delete_resource_in_transaction(
     conn: &Connection,
     kind: crate::backends::resource_identity::ResourceKind,
     id: &str,
+    rewrites_same_supplement: bool,
 ) -> Result<(), HtsError> {
     match kind {
         ResourceKind::CodeSystem => {
             let url = get_code_system_url(conn, id)?;
+            // Asked before the row is deleted.
+            let drops_expansions = !rewrites_same_supplement
+                && stored_supplement_declares_properties(
+                    conn,
+                    "COALESCE(json_extract(resource_json, '$.id'), id) = ?1",
+                    [id],
+                )?;
             delete_code_system(conn, id)?;
+            if drops_expansions {
+                invalidate_expansions_for_property_supplement(conn)?;
+            }
             if let Some(url) = url {
                 invalidate_expansion_cache_for_system(conn, &url)?;
             }

@@ -275,6 +275,7 @@ mod json_utils;
 pub mod ucum;
 // Public for internal testing only - not part of the public API
 #[doc(hidden)]
+mod date_arithmetic;
 pub mod date_operation;
 mod datetime_impl;
 pub mod debug_trace;

@@ -166,6 +166,46 @@ fn start_tx_stub() -> String {
             .mount(&server)
             .await;
 
+        // txTest04 to txTest07: validateVS(identifier-type, a Coding or a CodeableConcept).
+        // The patient's identifier type (v2-0203#MR) is in the value set and the
+        // contact's relationship (v2-0131#N) is not, as live HTS answers for both forms.
+        const IDENTIFIER_TYPE: &str = "http://hl7.org/fhir/ValueSet/identifier-type";
+        fn param<'a>(body: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+            body["parameter"]
+                .as_array()?
+                .iter()
+                .find(|p| p["name"] == name)
+        }
+        Mock::given(method("POST"))
+            .and(path("/ValueSet/$validate-code"))
+            .and(|req: &Request| {
+                serde_json::from_slice(&req.body).is_ok_and(|body: serde_json::Value| {
+                    param(&body, "url").is_some_and(|p| p["valueUri"] == IDENTIFIER_TYPE)
+                        && (param(&body, "coding").is_some()
+                            || param(&body, "codeableConcept").is_some())
+                })
+            })
+            .respond_with(|req: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let codings = match param(&body, "codeableConcept") {
+                    Some(p) => p["valueCodeableConcept"]["coding"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                    None => vec![param(&body, "coding").unwrap()["valueCoding"].clone()],
+                };
+                let result = codings.iter().any(|c| {
+                    c["system"] == "http://terminology.hl7.org/CodeSystem/v2-0203"
+                        && c["code"] == "MR"
+                });
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "resourceType": "Parameters",
+                    "parameter": [{ "name": "result", "valueBoolean": result }]
+                }))
+            })
+            .mount(&server)
+            .await;
+
         // txTest03: translate(cm-address-use-v2, Patient.address.use = 'home') -> 'H'.
         //
         // HTS requires `code` + `system` as named parameters. It rejects a lone

@@ -97,7 +97,8 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
     // Defer the FTS prebuild until after bootstrap so the index is built once
     // on the final post-import data rather than on stale data the bootstrap
     // sync is about to change.
-    let backend = SqliteTerminologyBackend::new_without_fts_prebuild(&config.database_url)?;
+    let backend = SqliteTerminologyBackend::new_without_fts_prebuild(&config.database_url)?
+        .with_max_compose_rows(config.max_compose_rows);
 
     bootstrap_sync_sqlite(&backend, &config).await?;
     warn_about_unranked_content(backend.unranked_content());
@@ -172,6 +173,7 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
 
     let backend = PostgresTerminologyBackend::new(&config.database_url)
         .await?
+        .with_max_compose_rows(config.max_compose_rows)
         .with_expansion_cache_bytes(config.expansion_cache_bytes);
 
     // The server is not listening yet, so no request waits on the bootstrap

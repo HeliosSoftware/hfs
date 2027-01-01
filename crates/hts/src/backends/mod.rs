@@ -20,7 +20,14 @@ pub(crate) mod closure;
 pub(crate) mod code_case;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod closure_table;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod compose_budget;
+
 pub(crate) mod concept_closure;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod duplicates;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod expansion_budget;
@@ -32,6 +39,18 @@ pub(crate) mod expansion_restriction;
 mod hierarchy;
 
 pub(crate) mod known_properties;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub mod supplied;
+
+/// What `$expand` of an inline value set says when nothing it refers to is
+/// known (SQLite).
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const NOTHING_RESOLVED: &str =
+    "None of the systems in the inline ValueSet compose could be resolved";
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod supplement_filters;
 
 /// Take the "valid but is not active" rule violation out of a
 /// `ValueSet/$validate-code` answer.
@@ -57,9 +76,16 @@ pub(crate) fn forget_not_active_rule(response: &mut crate::types::ValidateCodeRe
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod compose_parameters;
 pub(crate) mod regex_filter;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod validate_answer;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod request_scope;
+
+pub(crate) mod request_rows;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod reserved_code_spaces;
 
 pub(crate) mod resource_identity;
 
@@ -208,20 +234,6 @@ pub(crate) fn cache_key_fits<K: CacheKeyBytes>(key: &K) -> bool {
     key.key_bytes() <= BACKEND_CACHE_MAX_KEY_BYTES
 }
 
-/// Drops the repeats of a code that several includes select, as storing the
-/// expansion does: the pages and the total must not depend on whether it was
-/// computed or read back.
-pub(crate) fn keep_first_of_each_code(codes: &mut Vec<crate::types::ExpansionContains>) {
-    let mut seen: std::collections::HashSet<(&str, &str)> =
-        std::collections::HashSet::with_capacity(codes.len());
-    let first: Vec<bool> = codes
-        .iter()
-        .map(|c| seen.insert((&c.system, &c.code)))
-        .collect();
-    let mut first = first.into_iter();
-    codes.retain(|_| first.next().unwrap_or(true));
-}
-
 /// Whether `codes` lists one code of a code system more than once, which it
 /// only does when the entries differ in code system version.
 ///
@@ -328,6 +340,17 @@ pub(crate) fn cs_precedence_order_by(alias: &str) -> Cow<'static, str> {
 }
 
 fn build_cs_precedence_order_by(alias: &str) -> String {
+    cs_precedence_order_by_where(
+        alias,
+        &format!("EXISTS (SELECT 1 FROM concepts hc WHERE hc.system_id = {alias}.id)"),
+    )
+}
+
+/// [`cs_precedence_order_by`] with `has_concepts` as the SQL condition for
+/// tier 2, for a statement that can answer it in a better way for the rows it
+/// orders. It must hold for the same rows, or be the same for all rows of a
+/// URL that has only one.
+pub(crate) fn cs_precedence_order_by_where(alias: &str, has_concepts: &str) -> String {
     use crate::snomed_edition::{SNOMED_URL, default_edition, edition_uri};
     // `default_edition()` is a validated SCTID (digits only), so splicing it
     // into the SQL text is safe.
@@ -346,9 +369,7 @@ fn build_cs_precedence_order_by(alias: &str) -> String {
               WHEN 'example'     THEN 1 \
               WHEN 'not-present' THEN 2 \
               ELSE 1 END), \
-         (CASE WHEN EXISTS \
-             (SELECT 1 FROM concepts hc WHERE hc.system_id = {alias}.id) \
-             THEN 0 ELSE 1 END), \
+         (CASE WHEN {has_concepts} THEN 0 ELSE 1 END), \
          COALESCE({alias}.authority_rank, 0), \
          {other_edition}, \
          COALESCE({alias}.version, '') DESC, \

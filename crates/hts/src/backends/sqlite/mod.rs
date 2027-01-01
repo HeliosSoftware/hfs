@@ -22,6 +22,7 @@ pub(crate) mod concept_index_cache;
 mod concept_map;
 mod request_scope;
 pub(crate) mod resource_identity;
+mod supplement_filters;
 pub(crate) mod translate_store;
 pub(crate) mod use_refusal;
 mod value_set;
@@ -31,6 +32,7 @@ pub(crate) use request_scope::request_blocking;
 pub(crate) use value_set::invalidate_cs_id_cache;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -369,6 +371,12 @@ pub(crate) type PlainFtsCache = Arc<concept_index_cache::ConceptIndexCache>;
 #[derive(Clone)]
 pub struct SqliteTerminologyBackend {
     pool: Pool<SqliteConnectionManager>,
+    /// Most rows one evaluation of a ValueSet `compose` may read.
+    pub(crate) max_compose_rows: usize,
+    /// Advanced by every `invalidate_caches`. Part of the key under which a
+    /// request keeps the expansion of a stored value set, so that a write made
+    /// meanwhile is seen.
+    pub(crate) store_generation: Arc<AtomicU64>,
     /// Most `concept_closure` rows an import may give a code system; see
     /// [`Self::with_max_closure_rows`].
     max_closure_rows: usize,
@@ -493,6 +501,15 @@ pub struct SqliteTerminologyBackend {
     /// `$validate-code` all ask for the list on every request, and it only
     /// changes when a CodeSystem is written.
     pub(crate) global_supplements_cache: Arc<RwLock<Option<GlobalSupplements>>>,
+    /// The stored CodeSystem supplements that declare properties: the ones
+    /// whose values a compose filter may have to read. See
+    /// [`crate::backends::supplement_filters`].
+    pub(crate) property_supplements_cache:
+        Arc<RwLock<Option<crate::backends::supplement_filters::SharedPropertySupplements>>>,
+    /// The reserved code spaces of the stored code systems
+    /// (`CodeSystemOperations::reserved_code_spaces`), per version.
+    pub(crate) reserved_code_spaces_cache:
+        Arc<crate::backends::reserved_code_spaces::ReservedCodeSpaceCache>,
 }
 
 impl SqliteTerminologyBackend {
@@ -708,6 +725,8 @@ impl SqliteTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
             max_closure_rows: MAX_CLOSURE_ROWS,
             implicit_index,
             bg_index_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -730,6 +749,8 @@ impl SqliteTerminologyBackend {
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            property_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
         })
     }
 
@@ -810,7 +831,6 @@ impl SqliteTerminologyBackend {
     #[allow(dead_code)]
     pub fn in_memory() -> Result<Self, HtsError> {
         // Use a shared-cache URI so all pool connections share the same in-memory DB.
-        use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let uri = format!("file:hts_mem_{id}?mode=memory&cache=shared");
@@ -881,6 +901,8 @@ impl SqliteTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
             max_closure_rows: MAX_CLOSURE_ROWS,
             implicit_index: Arc::default(),
             bg_index_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -903,7 +925,17 @@ impl SqliteTerminologyBackend {
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            property_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
         })
+    }
+
+    /// Sets how many rows one evaluation of a ValueSet `compose` may read
+    /// (`HTS_MAX_COMPOSE_ROWS`). The default is
+    /// [`DEFAULT_MAX_COMPOSE_ROWS`](crate::config::DEFAULT_MAX_COMPOSE_ROWS).
+    pub fn with_max_compose_rows(mut self, rows: usize) -> Self {
+        self.max_compose_rows = rows;
+        self
     }
 
     /// Replaces how many `concept_closure` rows an import, the finalization of
@@ -1063,37 +1095,6 @@ pub(super) fn code_system_version_is_short(ver: &str) -> bool {
     !ver.contains('.') && ver.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Pick the highest-version row that matches `pattern`.
-///
-/// Each `x` segment in the pattern is a wildcard.  Bare numeric prefixes
-/// (e.g. `"1"`) match any version starting with that segment.  Returns
-/// `None` when no candidate matches.
-pub(super) fn code_system_select_version_match(
-    candidates: &[(String, Option<String>)],
-    pattern: &str,
-) -> Option<(String, Option<String>)> {
-    let segments: Vec<&str> = pattern.split('.').collect();
-    candidates
-        .iter()
-        .filter(|(_, v)| match v {
-            Some(actual) => code_system_version_matches(actual, &segments),
-            None => false,
-        })
-        .max_by(|a, b| a.1.cmp(&b.1))
-        .cloned()
-}
-
-fn code_system_version_matches(actual: &str, pattern_segments: &[&str]) -> bool {
-    let actual_segments: Vec<&str> = actual.split('.').collect();
-    if pattern_segments.len() > actual_segments.len() {
-        return false;
-    }
-    pattern_segments
-        .iter()
-        .zip(actual_segments.iter())
-        .all(|(p, a)| *p == "x" || *p == *a)
-}
-
 // ── BundleImportBackend ────────────────────────────────────────────────────────
 
 impl TerminologyCaches for SqliteTerminologyBackend {
@@ -1122,6 +1123,10 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         let Self {
             // Not a cache: the connection pool itself.
             pool: _,
+            // Not a cache: a configured limit.
+            max_compose_rows: _,
+            // Not a cache: advanced below.
+            store_generation,
             // Not a cache: a limit.
             max_closure_rows: _,
             // Not a cache: a dedup guard for in-flight background index builds.
@@ -1152,7 +1157,10 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_exists_cache,
             refused_index,
             global_supplements_cache,
+            property_supplements_cache,
+            reserved_code_spaces_cache,
         } = self;
+        store_generation.fetch_add(1, Ordering::SeqCst);
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
         // cache is already unusable, and failing a write because some unrelated
@@ -1189,6 +1197,10 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         if let Ok(mut guard) = global_supplements_cache.write() {
             *guard = None;
         }
+        if let Ok(mut guard) = property_supplements_cache.write() {
+            *guard = None;
+        }
+        reserved_code_spaces_cache.clear();
 
         // Process-global caches shared by every backend instance in this
         // process. CodeSystem writes and deletes already drop these on the

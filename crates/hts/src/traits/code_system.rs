@@ -101,6 +101,18 @@ pub trait CodeSystemOperations: Send + Sync {
         Ok(!hits.is_empty())
     }
 
+    /// True when the code system `url` is one the request supplies
+    /// (`tx-resource`) and this backend answers for from the request, not
+    /// from the store. Only the backend of such a request
+    /// ([`crate::backends::supplied::Overlay`]) ever says so, and only once
+    /// it has been asked about the code system ([`Self::code_system_exists`]).
+    ///
+    /// For the places that word an answer differently for a code system the
+    /// server does not hold itself.
+    fn supplied_with_request(&self, _url: &str) -> bool {
+        false
+    }
+
     /// Return the stored `language` value for the CodeSystem with the given URL.
     ///
     /// Hot-path helper for `$lookup`: previously this fact was extracted via a
@@ -116,6 +128,27 @@ pub trait CodeSystemOperations: Send + Sync {
         url: &str,
     ) -> Result<Option<String>, HtsError> {
         let _ = (ctx, url);
+        Ok(None)
+    }
+
+    /// The code spaces the code system `url` reserves for users to define
+    /// their own codes (`codesystem-reservedCodeSpace`), read from the
+    /// version `version`, or from the version the server prefers when none
+    /// is given.
+    ///
+    /// `Ok(None)` when no such code system is stored. Called for a code the
+    /// code system does not define, and by `$expand` for the code systems a
+    /// value set includes, so backends read only the parts of the resource
+    /// that are needed and remember the answer until the next write. The
+    /// default implementation returns `Ok(None)`: a backend that does not
+    /// implement it has no reserved code spaces.
+    async fn reserved_code_spaces(
+        &self,
+        ctx: &TenantContext,
+        url: &str,
+        version: Option<&str>,
+    ) -> Result<Option<std::sync::Arc<super::ReservedCodeSpaces>>, HtsError> {
+        let _ = (ctx, url, version);
         Ok(None)
     }
 
@@ -186,6 +219,34 @@ pub trait CodeSystemOperations: Send + Sync {
         version: Option<&str>,
         codes: &[String],
     ) -> Result<crate::types::CodesPresent, HtsError>;
+
+    /// Those of the supplements `urls` whose properties compose filters read
+    /// when a request or a value set asks for them: the stored ones that
+    /// declare properties.
+    async fn supplements_with_properties(
+        &self,
+        _ctx: &TenantContext,
+        _urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        Ok(Vec::new())
+    }
+
+    /// The codes for which a stored supplement of the code system
+    /// `system_url`, in `version`, has a value of its own that passes the
+    /// compose `filter` (for `!=`, `not-in` and `exists` = `false`: one that
+    /// a concept it selects may not have). The supplements are the global
+    /// ones and those of `use_supplements` that declare the property; `None`
+    /// when there are none. The code system need not be stored.
+    async fn codes_filtered_by_supplements(
+        &self,
+        _ctx: &TenantContext,
+        _system_url: &str,
+        _version: Option<&str>,
+        _filter: &serde_json::Value,
+        _use_supplements: &[String],
+    ) -> Result<Option<Vec<String>>, HtsError> {
+        Ok(None)
+    }
 
     /// Look up the `(is_abstract, inactive)` flags for a batch of concept codes
     /// in the given CodeSystem URL.

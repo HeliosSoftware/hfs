@@ -46,6 +46,7 @@ use helios_persistence::tenant::TenantContext;
 use indexmap::IndexSet;
 use serde_json::{Value, json};
 
+use super::reserved_code_space;
 use super::supplements::{applicable_global_supplements, supplement_wrong_version};
 use crate::backends::known_properties::{KnownProperty, KnownPropertyCodes};
 use crate::error::HtsError;
@@ -2707,11 +2708,16 @@ async fn process_expand_inner<B: TerminologyBackend>(
     super::validate_input::ensure_version_params_agree(&params)?;
     let force_system_versions = collect_version_pins(&params, "force-system-version");
     let system_version_defaults = collect_version_pins(&params, "system-version");
+    // Kept for the codes in reserved code spaces, which are added to the
+    // expansion after the backend has taken the request.
+    let reserved_system_version_defaults = system_version_defaults.clone();
+    let mut reserved_global_supplements: Vec<String> = Vec::new();
     // `default-valueset-version` request param (FHIR R5 §$expand): per-VS
     // version pins applied when a `compose.include[].valueSet[]` reference
     // lacks a `|version` suffix. Same `<url>|<version>` shape as the
     // `*-system-version` pins; collected via the same helper.
     let default_value_set_versions = collect_version_pins(&params, "default-valueset-version");
+    let reserved_default_value_set_versions = default_value_set_versions.clone();
     // `check-system-version` never chooses the version: the version is chosen
     // as if the parameter was not there, and then checked. When the version
     // that was used doesn't satisfy the pattern, the answer is a 4xx
@@ -2769,6 +2775,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
         force_system_versions: force_system_versions.clone(),
         system_version_defaults,
         default_value_set_versions,
+        // The request's `useSupplement`s. Those the value set asks for are
+        // found by the backend, which reads the value sets it expands.
+        use_supplements: super::supplements::requested(&params),
     };
     // A value set that is in hand declares its `system-version` defaults
     // before it is expanded.
@@ -3058,6 +3067,64 @@ async fn process_expand_inner<B: TerminologyBackend>(
             }
         }
     }
+    // ── Codes in reserved code spaces ────────────────────────────────────────
+    // A code system may reserve code spaces for codes it does not define. The
+    // backend expands what code systems define, so the reserved codes the
+    // value set lists are added here, after the others, and the expansion is
+    // marked unclosed when the value set holds reserved codes it cannot list.
+    let reserved_unclosed_by: Option<String> = match source_vs.as_ref() {
+        Some(vs) => {
+            let additions = reserved_code_space::expansion_additions(
+                state.backend(),
+                &ctx,
+                vs,
+                &reserved_code_space::ExpansionScope {
+                    imports: reserved_code_space::ImportScope {
+                        params: &params,
+                        default_versions: &reserved_default_value_set_versions,
+                    },
+                    supplements: &applied_supplements,
+                    forced_versions: &force_system_versions,
+                    default_versions: &reserved_system_version_defaults,
+                    filter: filter.as_deref().filter(|text| !text.is_empty()),
+                },
+            )
+            .await?;
+            let unclosed_by = additions.unclosed_by.clone();
+            reserved_global_supplements.extend(additions.used_global_supplements.iter().cloned());
+            let on_page = resp.contains.len();
+            let offset = resp.offset.or(offset).unwrap_or(0) as usize;
+            // A backend that reports no total has returned all there is.
+            let others = resp.total.map_or(offset + on_page, |total| total as usize);
+            let added = additions.listed.len();
+            if added > 0 {
+                if let Some(total) = resp.total.as_mut() {
+                    *total = total.saturating_add(added as u32);
+                }
+                // An entry says which version it is of only where the
+                // entries of the backend do: some of its routes leave the
+                // version out, and an expansion names the version of an
+                // entry when the entries of a code system differ in it.
+                let unversioned: HashSet<String> = resp
+                    .contains
+                    .iter()
+                    .filter(|entry| entry.version.is_none())
+                    .map(|entry| entry.system.clone())
+                    .collect();
+                let mut added =
+                    additions.page(others, on_page, offset, count.map(|count| count as usize));
+                for entry in &mut added {
+                    if unversioned.contains(&entry.system) {
+                        entry.version = None;
+                    }
+                }
+                resp.contains.extend(added);
+            }
+            unclosed_by
+        }
+        None => None,
+    };
+
     // ── Per-system CodeSystem metadata lookup (one search per distinct URL) ──
     // The CS resource is consulted by THREE downstream blocks:
     //   - apply_display_language (for CS.language → preferredForLanguage)
@@ -3068,7 +3135,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // the call count to one per system on the cache-miss path.
     let mut cs_by_url: HashMap<String, Option<Value>> = HashMap::new();
     {
-        // Collect systems from expansion items first.
+        // Collect systems from expansion items first. The set also bounds the
+        // cost of removing duplicates: an inline compose can name a different
+        // system in each of its clauses.
         let mut systems: BTreeSet<&str> = resp.contains.iter().map(|c| c.system.as_str()).collect();
         // Also add systems from compose.include[] so that empty expansions
         // (e.g. count=0 or filter matched nothing) still populate cs_by_url,
@@ -3184,6 +3253,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // The global supplements that contribute to the expansion. Only those
     // are reported as `used-supplement`; a referenced one always is.
     let mut used_global_supplements: BTreeSet<String> = BTreeSet::new();
+    used_global_supplements.extend(reserved_global_supplements);
 
     // Rebuild bare_supplement_urls including any VS-extension additions and
     // the global supplements.
@@ -4294,13 +4364,21 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 == Some("fragment")
         })
         .collect();
-    if !fragment_systems.is_empty() {
+    // A value set that holds codes of a reserved code space without listing
+    // them has no complete expansion either: anybody may make such a code.
+    let unclosed_reason = match (fragment_systems.first(), reserved_unclosed_by) {
         // Match the IG fixture wording verbatim — txTests compares the string
         // (no $external$ wildcard for the reason text).
-        let reason = format!(
-            "This extension is based on a fragment of the code system {}",
-            fragment_systems[0]
-        );
+        (Some(fragment), _) => Some(format!(
+            "This extension is based on a fragment of the code system {fragment}"
+        )),
+        (None, Some(code_system)) => Some(format!(
+            "The code system {code_system} reserves code spaces for codes it does not \
+             define, which this value set includes and the expansion cannot list"
+        )),
+        (None, None) => None,
+    };
+    if let Some(reason) = unclosed_reason {
         expansion["extension"] = json!([
             {
                 "url": "http://hl7.org/fhir/StructureDefinition/valueset-unclosed",
@@ -5147,7 +5225,8 @@ pub async fn expand_handler<B: TerminologyBackend>(
     let mut params = extract_parameter_array(&body)?;
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    expand_result_respond(process_expand(&state, params).await, format)
+    let result = super::on_request_state!(&state, &params, |st| process_expand(st, params).await);
+    expand_result_respond(result, format)
 }
 
 /// `GET /ValueSet/$expand?url=<url>`
@@ -5166,7 +5245,8 @@ pub async fn get_expand_handler<B: TerminologyBackend>(
     let mut params = query_params_to_fhir_params(pairs);
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    expand_result_respond(process_expand(&state, params).await, format)
+    let result = super::on_request_state!(&state, &params, |st| process_expand(st, params).await);
+    expand_result_respond(result, format)
 }
 
 /// Sentinel marker prepended to a [`HtsError::VsInvalid`] when an $expand
@@ -5402,10 +5482,10 @@ pub async fn expand_by_id_post<B: TerminologyBackend>(
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    expand_result_respond(
-        process_expand_target(&state, params, Some(&instance)).await,
-        format,
-    )
+    let result = super::on_request_state!(&state, &params, |st| {
+        process_expand_target(st, params, Some(&instance)).await
+    });
+    expand_result_respond(result, format)
 }
 
 /// `GET /ValueSet/{id}/$expand?filter=<text>&count=<n>`
@@ -5434,10 +5514,10 @@ pub async fn get_expand_by_id<B: TerminologyBackend>(
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    expand_result_respond(
-        process_expand_target(&state, params, Some(&instance)).await,
-        format,
-    )
+    let result = super::on_request_state!(&state, &params, |st| {
+        process_expand_target(st, params, Some(&instance)).await
+    });
+    expand_result_respond(result, format)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

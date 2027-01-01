@@ -239,7 +239,20 @@ async fn validate_entry<B: TerminologyBackend>(
 }
 
 /// Process a `ValueSet/$batch-validate-code` request body.
+///
+/// The batch's ValueSet is evaluated once for all the items that use it; when
+/// it is too costly, each of them reports that. An item with a ValueSet of
+/// its own succeeds or fails on its own, but the rows of all of them count
+/// towards one total, and the items after it is spent are too costly as well.
 pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
+    state: &AppState<B>,
+    params: Vec<Value>,
+    format: ResponseFormat,
+) -> Result<Response, HtsError> {
+    crate::backends::request_rows::with_total(validate_vs_batch(state, params, format)).await
+}
+
+async fn validate_vs_batch<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
     format: ResponseFormat,
@@ -389,7 +402,10 @@ pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = take_parameter_array(body)?;
     inject_accept_language(&headers, &mut params);
-    process_vs_batch_validate(&state, params, format).await
+    super::on_request_state!(&state, &params, |st| process_vs_batch_validate(
+        st, params, format
+    )
+    .await)
 }
 
 /// `POST /CodeSystem/$batch-validate-code`
@@ -406,7 +422,10 @@ pub async fn cs_batch_validate_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = take_parameter_array(body)?;
     inject_accept_language(&headers, &mut params);
-    process_cs_batch_validate(&state, params, format).await
+    super::on_request_state!(&state, &params, |st| process_cs_batch_validate(
+        st, params, format
+    )
+    .await)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

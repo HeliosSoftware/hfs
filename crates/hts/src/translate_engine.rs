@@ -57,6 +57,10 @@
 //! [`MAX_FAILED_SCOPE_LOOKUPS`] map scopes are looked up in vain: with more
 //! scopes than that, those that resolve to no value set are told apart in
 //! one statement and not looked up.
+//!
+//! The rows read to evaluate value sets have one total for the request as
+//! well (`HTS_MAX_COMPOSE_ROWS`); a request that spends it is refused as
+//! `too-costly`.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -67,6 +71,7 @@ use std::sync::Arc;
 use helios_persistence::tenant::TenantContext;
 use serde::Deserialize;
 
+use crate::backends::request_rows;
 use crate::backends::{
     MAX_TRANSLATE_CONTENT_BYTES, MAX_TRANSLATE_MATCHES, ensure_translate_within,
 };
@@ -703,11 +708,15 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
     }
 }
 
-/// Whether a failed read says nothing about what was read: a server fault, or
-/// a server too busy to do it now. It ends the request, where any other
-/// failure is taken as "cannot be evaluated" and kept.
+/// Whether a failed read says nothing about what was read: a server fault, a
+/// server too busy to do it now, or the request's total of rows spent (see
+/// [`request_rows::with_total`]). It ends the request, where any other failure
+/// is taken as "cannot be evaluated" and kept. Ignoring a spent total would
+/// answer with maps whose scope was never checked.
 fn is_not_an_answer(error: &HtsError) -> bool {
-    error.is_server_fault() || matches!(error, HtsError::Busy(_))
+    error.is_server_fault()
+        || matches!(error, HtsError::Busy(_))
+        || (matches!(error, HtsError::ExpansionTooCostly(_)) && request_rows::spent())
 }
 
 /// A map that applies, with its groups that concern the concept asked for
