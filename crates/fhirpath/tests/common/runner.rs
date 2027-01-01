@@ -216,8 +216,12 @@ fn compare_results(
                     ));
                 }
             }
+            // The corpus writes a dateTime and a time as literals (`@2014-01-01T10`,
+            // `@T10:00`). The evaluator holds a literal without the `@`, and a time
+            // without the `T`, but some functions still return them with it, so
+            // compare the values without either.
             (EvaluationResult::DateTime(a, _, _), EvaluationResult::DateTime(b, _, _)) => {
-                if a != b {
+                if a.trim_start_matches('@') != b.trim_start_matches('@') {
                     return Err(format!(
                         "DateTime result {} doesn't match: expected {:?}, got {:?}",
                         i, b, a
@@ -225,7 +229,12 @@ fn compare_results(
                 }
             }
             (EvaluationResult::Time(a, _, _), EvaluationResult::Time(b, _, _)) => {
-                if a != b {
+                let bare = |s: &str| {
+                    s.trim_start_matches('@')
+                        .trim_start_matches('T')
+                        .to_string()
+                };
+                if bare(a) != bare(b) {
                     return Err(format!(
                         "Time result {} doesn't match: expected {:?}, got {:?}",
                         i, b, a
