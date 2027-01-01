@@ -19,9 +19,11 @@
 //! inside the slice's subtree (`$this` meaning the item root). Paths that
 //! traverse `extension('url')` compile to a dedicated `extension` matcher
 //! instead (array containment is not expressible as a plain pattern).
-//! Discriminator paths whose constants overlap (`system` next to
-//! `system.value`) produce a slice with no match and no minimum, with a
-//! warning (#3403).
+//! Discriminator paths that overlap (`type` next to `type.coding.code`,
+//! `system` next to `system.value`) merge into one pattern when the
+//! constants agree, in either declaration order. A primitive's `value`
+//! child is the JSON primitive itself. Constants that contradict still
+//! leave the slice with no match and no minimum, with a warning (#3748).
 //!
 //! `exists` discriminators compile to an `exists` matcher: expected
 //! presence/absence per path, read from the slice differential (`min >= 1`
@@ -815,16 +817,18 @@ fn build_pattern_match(
             }
             this_constant = Some(constant);
         } else {
-            let keys: Vec<&str> = rsegs
-                .iter()
-                .map(|r| match r {
-                    RSeg::Key(k) => k.as_str(),
-                    RSeg::Extension(_) => unreachable!("extension paths handled above"),
-                })
-                .collect();
-            // `node` is the sliced element; resolved keys (not the raw
-            // discriminator path) decide which segments repeat.
-            insert_nested(node, &mut pattern, &keys, constant)?;
+            let keys = json_keys(target, &rsegs);
+            if keys.is_empty() {
+                this_constant = Some(match this_constant {
+                    Some(existing) => merge_values(&existing, &constant)?,
+                    None => constant,
+                });
+            } else {
+                let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+                // `node` is the sliced element; resolved keys (not the raw
+                // discriminator path) decide which segments repeat.
+                insert_nested(node, &mut pattern, &keys, constant)?;
+            }
         }
     }
 
@@ -864,19 +868,14 @@ fn build_extension_match(node: &super::tree::Node, segs: &[DSeg]) -> Option<Matc
     let (target, rsegs) = resolve_path(node, segs)?;
     let constant = constant_of(target)?;
 
-    let tail_keys: Vec<&str> = rsegs[urls.len()..]
-        .iter()
-        .map(|r| match r {
-            RSeg::Key(k) => k.as_str(),
-            RSeg::Extension(_) => unreachable!("chain shape checked above"),
-        })
-        .collect();
-    let pattern = if tail_keys.is_empty() {
+    let tail = json_keys(target, &rsegs[urls.len()..]);
+    let pattern = if tail.is_empty() {
         constant
     } else {
         let mut map = Map::new();
         let start = extension_pattern_root(node, segs).unwrap_or(node);
-        insert_nested(start, &mut map, &tail_keys, constant)?;
+        let keys: Vec<&str> = tail.iter().map(String::as_str).collect();
+        insert_nested(start, &mut map, &keys, constant)?;
         Value::Object(map)
     };
 
@@ -1011,6 +1010,23 @@ fn extension_pattern_root<'a>(
     Some(current)
 }
 
+/// JSON keys for a pattern matcher. A primitive's `value` child
+/// (`http://hl7.org/fhirpath/System.*`) is the JSON primitive itself, not a
+/// nested `{value: …}` object the instance never carries (#3748).
+fn json_keys(target: &super::tree::Node, rsegs: &[RSeg]) -> Vec<String> {
+    let mut keys: Vec<String> = rsegs
+        .iter()
+        .map(|r| match r {
+            RSeg::Key(k) => k.clone(),
+            RSeg::Extension(url) => format!("extension('{url}')"),
+        })
+        .collect();
+    if target.system_value && keys.last().map(String::as_str) == Some("value") {
+        keys.pop();
+    }
+    keys
+}
+
 /// Nest `value` under `keys`, merging sibling discriminators into one object.
 /// A segment the slice subtree marks `array` is wrapped in an array, and
 /// later siblings join that same item, so `coding.code` + `coding.system` on
@@ -1019,10 +1035,10 @@ fn extension_pattern_root<'a>(
 /// shape the differential does not mark stays an object; slice matching then
 /// treats one array item as enough.
 ///
-/// Returns `None` when the path overlaps a constant another discriminator
-/// already placed: a segment to descend into holds something other than an
-/// object (or, for a repeating segment, an array whose first item is an
-/// object), or the final segment already holds a different value (#3403).
+/// When a later discriminator's path overlaps one already placed, objects
+/// (and the first items of one-item arrays) are deep-merged. Two leaves that
+/// differ, or a descent into a scalar that is not this primitive's own
+/// value, still return `None` (#3748).
 fn insert_nested(
     node: &super::tree::Node,
     map: &mut Map<String, Value>,
@@ -1032,7 +1048,7 @@ fn insert_nested(
     let (last, init) = keys.split_last().expect("non-empty key path");
     let mut current_node = Some(node);
     let mut current = map;
-    for key in init {
+    for (i, key) in init.iter().enumerate() {
         current_node = current_node.and_then(|n| n.children.get(*key));
         let repeats = current_node.is_some_and(|n| n.schema.array == Some(true));
         let nested = current.entry((*key).to_string()).or_insert_with(|| {
@@ -1043,12 +1059,24 @@ fn insert_nested(
                 object
             }
         });
-        current = if repeats {
+        let slot = if repeats {
             nested.as_array_mut().and_then(|items| items.first_mut())
         } else {
             Some(nested)
+        }?;
+        if let Value::Object(obj) = slot {
+            current = obj;
+            continue;
         }
-        .and_then(Value::as_object_mut)?;
+        // A primitive already placed at this segment: a remaining `.value`
+        // child that repeats the same constant is the same JSON value.
+        let remaining_is_value = init[i + 1..].is_empty() && *last == "value";
+        if remaining_is_value {
+            let merged = merge_values(slot, &value)?;
+            *slot = merged;
+            return Some(());
+        }
+        return None;
     }
     let leaf = current_node.and_then(|n| n.children.get(*last));
     let repeats = leaf.is_some_and(|n| n.schema.array == Some(true));
@@ -1058,10 +1086,61 @@ fn insert_nested(
         value
     };
     if let Some(existing) = current.get(*last) {
-        return (*existing == value).then_some(());
+        let merged = merge_values(existing, &value)?;
+        current.insert((*last).to_string(), merged);
+        return Some(());
     }
     current.insert((*last).to_string(), value);
     Some(())
+}
+
+/// `{ "value": X }` is a snapshot's name for a primitive's System.value
+/// child; JSON on the wire is just `X`.
+fn as_json_primitive(v: &Value) -> Option<&Value> {
+    match v {
+        Value::Object(map) if map.len() == 1 => map.get("value").filter(|inner| {
+            matches!(
+                inner,
+                Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null
+            )
+        }),
+        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => Some(v),
+        _ => None,
+    }
+}
+
+/// Combine two constants at the same JSON location. Objects merge key-wise;
+/// one-item arrays merge their first items. `None` where two leaves differ.
+fn merge_values(a: &Value, b: &Value) -> Option<Value> {
+    if a == b {
+        return Some(a.clone());
+    }
+    if let (Some(pa), Some(pb)) = (as_json_primitive(a), as_json_primitive(b)) {
+        return (pa == pb).then(|| pa.clone());
+    }
+    match (a, b) {
+        (Value::Object(ma), Value::Object(mb)) => {
+            let mut out = ma.clone();
+            for (key, vb) in mb {
+                if let Some(va) = out.get(key) {
+                    out.insert(key.clone(), merge_values(va, vb)?);
+                } else {
+                    out.insert(key.clone(), vb.clone());
+                }
+            }
+            Some(Value::Object(out))
+        }
+        (Value::Array(aa), Value::Array(ab)) if aa.len() == 1 && ab.len() == 1 => {
+            Some(Value::Array(vec![merge_values(&aa[0], &ab[0])?]))
+        }
+        (Value::Array(aa), other) if aa.len() == 1 && !other.is_array() => {
+            Some(Value::Array(vec![merge_values(&aa[0], other)?]))
+        }
+        (other, Value::Array(ab)) if ab.len() == 1 && !other.is_array() => {
+            Some(Value::Array(vec![merge_values(other, &ab[0])?]))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1095,5 +1174,29 @@ mod tests {
             .map(|n| discriminator("value", &format!("p{n}")))
             .collect();
         assert_eq!(discriminator_summary(&many).chars().count(), limit + 1);
+    }
+
+    #[test]
+    fn merge_values_combines_objects_and_one_item_arrays() {
+        assert_eq!(
+            merge_values(
+                &json!({ "coding": [{ "code": "MR" }] }),
+                &json!({ "coding": [{ "system": "http://s" }] })
+            ),
+            Some(json!({ "coding": [{ "code": "MR", "system": "http://s" }] }))
+        );
+        assert_eq!(
+            merge_values(&json!("X"), &json!({ "value": "X" })),
+            Some(json!("X"))
+        );
+        assert_eq!(
+            merge_values(&json!({ "value": "X" }), &json!("X")),
+            Some(json!("X"))
+        );
+        assert_eq!(merge_values(&json!("X"), &json!("Y")), None);
+        assert_eq!(
+            merge_values(&json!({ "code": "SS" }), &json!({ "code": "MR" })),
+            None
+        );
     }
 }

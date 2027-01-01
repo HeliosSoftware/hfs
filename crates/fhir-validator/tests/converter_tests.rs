@@ -821,6 +821,20 @@ fn identifier_slicing_sd(discriminators: Value, slice_elements: Vec<Value>) -> V
     })
 }
 
+/// Asserts that slice `S` converted with `match.value` and kept its `min`.
+fn assert_slice_match(sd: &Value, expected: Value) {
+    let conversion = convert(sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    let slice = &value["elements"]["identifier"]["slicing"]["slices"]["S"];
+    assert_eq!(slice["match"]["value"], expected, "{slice}");
+    assert_eq!(slice["min"], json!(1), "{slice}");
+    assert!(
+        conversion.warnings.is_empty(),
+        "unexpected conversion warnings: {:?}",
+        conversion.warnings
+    );
+}
+
 /// Asserts that slice `S` was kept with neither a match nor a minimum and that
 /// the conversion warned about it.
 fn assert_slice_kept_without_match(sd: &Value) {
@@ -844,10 +858,39 @@ fn assert_slice_kept_without_match(sd: &Value) {
     );
 }
 
-/// A discriminator path that descends into another discriminator's scalar
-/// constant leaves the slice without a match (#3403).
+/// A primitive's `value` child repeats the primitive: same JSON constant,
+/// in either discriminator order (#3748).
 #[test]
-fn a_discriminator_below_a_scalar_constant_keeps_the_slice_without_a_match() {
+fn a_primitive_value_child_that_repeats_the_primitive_merges() {
+    let elements = vec![
+        json!({
+            "id": "Patient.identifier:S.system", "path": "Patient.identifier.system",
+            "fixedUri": "http://example.org/mrn"
+        }),
+        json!({
+            "id": "Patient.identifier:S.system.value",
+            "path": "Patient.identifier.system.value",
+            "fixedString": "http://example.org/mrn"
+        }),
+    ];
+    for discriminators in [
+        json!([
+            { "type": "value", "path": "system" },
+            { "type": "value", "path": "system.value" }
+        ]),
+        json!([
+            { "type": "value", "path": "system.value" },
+            { "type": "value", "path": "system" }
+        ]),
+    ] {
+        let sd = identifier_slicing_sd(discriminators, elements.clone());
+        assert_slice_match(&sd, json!({ "system": "http://example.org/mrn" }));
+    }
+}
+
+/// Two constants on the same primitive that disagree stay untranslatable.
+#[test]
+fn a_primitive_value_child_that_contradicts_the_primitive_has_no_match() {
     let sd = identifier_slicing_sd(
         json!([
             { "type": "value", "path": "system" },
@@ -856,12 +899,12 @@ fn a_discriminator_below_a_scalar_constant_keeps_the_slice_without_a_match() {
         vec![
             json!({
                 "id": "Patient.identifier:S.system", "path": "Patient.identifier.system",
-                "fixedUri": "http://example.org/mrn"
+                "fixedUri": "http://example.org/a"
             }),
             json!({
                 "id": "Patient.identifier:S.system.value",
                 "path": "Patient.identifier.system.value",
-                "fixedString": "http://example.org/mrn"
+                "fixedString": "http://example.org/b"
             }),
         ],
     );
@@ -899,9 +942,9 @@ fn a_discriminator_below_an_array_constant_keeps_the_slice_without_a_match() {
 }
 
 /// Two of three discriminators overlap, the longer path declared first: the
-/// shorter one would replace the constant already nested below it (#3403).
+/// shorter one merges with the constant already nested below it (#3748).
 #[test]
-fn a_discriminator_that_is_a_prefix_of_an_earlier_one_keeps_the_slice_without_a_match() {
+fn a_discriminator_that_is_a_prefix_of_an_earlier_one_merges() {
     let sd = identifier_slicing_sd(
         json!([
             { "type": "value", "path": "use" },
@@ -924,7 +967,173 @@ fn a_discriminator_that_is_a_prefix_of_an_earlier_one_keeps_the_slice_without_a_
             }),
         ],
     );
-    assert_slice_kept_without_match(&sd);
+    assert_slice_match(
+        &sd,
+        json!({
+            "use": "official",
+            "system": "http://example.org/mrn"
+        }),
+    );
+}
+
+fn identifier_type_slicing_sd(discriminators: Value, type_pattern: Value, code: &str) -> Value {
+    identifier_slicing_sd(
+        discriminators,
+        vec![
+            json!({
+                "id": "Patient.identifier:S.type",
+                "path": "Patient.identifier.type",
+                "patternCodeableConcept": type_pattern
+            }),
+            json!({
+                "id": "Patient.identifier:S.type.coding",
+                "path": "Patient.identifier.type.coding",
+                "max": "1", "base": { "max": "*" }
+            }),
+            json!({
+                "id": "Patient.identifier:S.type.coding.code",
+                "path": "Patient.identifier.type.coding.code",
+                "fixedCode": code
+            }),
+        ],
+    )
+}
+
+const V2_0203: &str = "http://terminology.hl7.org/CodeSystem/v2-0203";
+
+/// `pattern@type` then `value@type.coding.code`, and the reverse: one match
+/// whose coding carries both the pattern's system and the fixed code (#3748).
+#[test]
+fn overlapping_type_and_coding_code_discriminators_merge_in_either_order() {
+    let pattern = json!({ "coding": [{ "system": V2_0203 }] });
+    let expected = json!({
+        "type": { "coding": [{ "system": V2_0203, "code": "MR" }] }
+    });
+    for discriminators in [
+        json!([
+            { "type": "pattern", "path": "type" },
+            { "type": "value", "path": "type.coding.code" }
+        ]),
+        json!([
+            { "type": "value", "path": "type.coding.code" },
+            { "type": "pattern", "path": "type" }
+        ]),
+    ] {
+        let sd = identifier_type_slicing_sd(discriminators, pattern.clone(), "MR");
+        assert_slice_match(&sd, expected.clone());
+    }
+}
+
+/// A pattern that already names a code and a discriminator that names another
+/// cannot be satisfied by any instance.
+#[test]
+fn overlapping_type_and_coding_code_discriminators_that_contradict_have_no_match() {
+    let pattern = json!({ "coding": [{ "system": V2_0203, "code": "SS" }] });
+    for discriminators in [
+        json!([
+            { "type": "pattern", "path": "type" },
+            { "type": "value", "path": "type.coding.code" }
+        ]),
+        json!([
+            { "type": "value", "path": "type.coding.code" },
+            { "type": "pattern", "path": "type" }
+        ]),
+    ] {
+        let sd = identifier_type_slicing_sd(discriminators, pattern.clone(), "MR");
+        assert_slice_kept_without_match(&sd);
+    }
+}
+
+/// Converted overlapping discriminators are what the engine uses for min/max,
+/// in either declaration order.
+#[test]
+fn overlapping_discriminators_are_enforced_by_the_engine_in_either_order() {
+    use helios_fhir::FhirVersion;
+    use helios_fhir_validator::packs::core_registry;
+    use helios_fhir_validator::{
+        CompositeResolver, ErrorKind, SchemaRegistry, ValidationOptions, Validator,
+    };
+    use std::sync::Arc;
+
+    const URL: &str = "http://example.org/StructureDefinition/identifier-slicing";
+    let pattern = json!({ "coding": [{ "system": V2_0203 }] });
+    let matching = json!({
+        "resourceType": "Patient",
+        "identifier": [{
+            "system": "http://example.org/mrn",
+            "value": "1",
+            "type": { "coding": [{ "system": V2_0203, "code": "MR" }] }
+        }]
+    });
+    let wrong_code = json!({
+        "resourceType": "Patient",
+        "identifier": [{
+            "type": { "coding": [{ "system": V2_0203, "code": "SS" }] }
+        }]
+    });
+    let two_matching = json!({
+        "resourceType": "Patient",
+        "identifier": [
+            { "type": { "coding": [{ "system": V2_0203, "code": "MR" }] } },
+            { "type": { "coding": [{ "system": V2_0203, "code": "MR" }] } }
+        ]
+    });
+
+    for discriminators in [
+        json!([
+            { "type": "pattern", "path": "type" },
+            { "type": "value", "path": "type.coding.code" }
+        ]),
+        json!([
+            { "type": "value", "path": "type.coding.code" },
+            { "type": "pattern", "path": "type" }
+        ]),
+    ] {
+        let sd = identifier_type_slicing_sd(discriminators, pattern.clone(), "MR");
+        let conversion = convert(&sd).expect("conversion");
+        let mut overlay = SchemaRegistry::new();
+        assert!(overlay.insert(conversion.schema));
+        let validator = Validator::new(Arc::new(CompositeResolver::new(vec![
+            Arc::new(overlay),
+            core_registry(FhirVersion::R4),
+        ])));
+        let opts = ValidationOptions {
+            profiles: vec![URL.to_string()],
+            ..Default::default()
+        };
+        let kinds = |resource: &Value| {
+            validator
+                .validate_sync(resource, &opts)
+                .errors
+                .into_iter()
+                .map(|e| e.kind)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !kinds(&matching).contains(&ErrorKind::SliceCardinality),
+            "one matching identifier: {:?}",
+            validator.validate_sync(&matching, &opts).errors
+        );
+        assert!(
+            kinds(&wrong_code).contains(&ErrorKind::SliceCardinality),
+            "wrong code must fail slice min: {:?}",
+            validator.validate_sync(&wrong_code, &opts).errors
+        );
+        let unmatched = json!({
+            "resourceType": "Patient",
+            "identifier": [{ "system": "http://example.org/mrn", "value": "1" }]
+        });
+        assert!(
+            kinds(&unmatched).contains(&ErrorKind::SliceCardinality),
+            "an identifier that matches no slice must fail min: {:?}",
+            validator.validate_sync(&unmatched, &opts).errors
+        );
+        assert!(
+            kinds(&two_matching).contains(&ErrorKind::SliceCardinality),
+            "two matching identifiers must fail slice max: {:?}",
+            validator.validate_sync(&two_matching, &opts).errors
+        );
+    }
 }
 
 /// The same discriminator path listed twice carries the same constant and
