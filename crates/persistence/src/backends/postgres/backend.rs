@@ -131,10 +131,22 @@ fn bulk_index_rebuild_fts_from_env() -> bool {
 /// (case-insensitive). Startup waits for the online build to complete (~334 s
 /// measured on a ~20M-resource corpus) and fails soft with a warning if a
 /// bounded `lock_timeout` or other error prevents the upgrade. Unsetting the
-/// flag keeps the upgraded index in place. Adding `INCLUDE (resource_id)`
-/// disables B-tree deduplication and grows `idx_search_reference_pattern` by
-/// roughly 3x (5.5 GB to 16 GB measured). Enable on one instance or during
+/// flag keeps the upgraded index in place. Enable on one instance or during
 /// maintenance — not while another instance runs a bulk index rebuild.
+///
+/// Worst-case startup delay: the build is attempted up to three times, and the
+/// last step of `CREATE INDEX CONCURRENTLY` waits (at most the 5 s
+/// `lock_timeout`) for every older snapshot in the database. A query or
+/// transaction that stays open, even one that never touches `search_index`,
+/// can therefore fail each attempt after the build work is done: startup
+/// blocks for up to about three build times and comes up without the covering
+/// index. Run it in a quiet window.
+///
+/// Disk: adding `INCLUDE (resource_id)` disables B-tree deduplication, so
+/// `idx_search_reference_pattern` grows more the more resources share a
+/// reference: 3x (5.5 GB to 16 GB) to 8x (146 MB to 1,225 MB) measured on
+/// mixed corpora, up to ~20x where most references are shared by 100 or more
+/// resources. The old and new index exist side by side until the swap.
 fn covering_reference_index_from_env() -> bool {
     std::env::var("HFS_PG_COVERING_REFERENCE_INDEX")
         .ok()
