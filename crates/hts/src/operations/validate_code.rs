@@ -707,17 +707,12 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     };
 
     // The displayLanguage parameter may carry a comma-separated list (e.g.
-    // `de,it,zh` per the IG `validation/simple-code-good-language` fixture).
-    // Split on `,` (trim each) so we can match any of the requested languages.
-    let requested_langs: Vec<String> = display_language
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.split(',')
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    // `de,it,zh` per the IG `validation/simple-code-good-language` fixture),
+    // with weights and the wildcard `*` as in `Accept-Language`.
+    let crate::language::RequestedLanguages {
+        tags: requested_langs,
+        wildcard: any_language,
+    } = crate::language::requested_languages(display_language);
 
     // Find the "preferred" display in any of the requested languages, if any.
     // Matching is BCP-47-aware (RFC 4647 Lookup, see [`crate::language`]):
@@ -830,11 +825,13 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
             // No display in a language asked for: a display of the default
             // language is valid, one of another language is not (`fil` is
             // asked for, and `fi` is not a form of it:
-            // `language/language-prefix-validate-fil-fi`).
+            // `language/language-prefix-validate-fil-fi`), unless the
+            // request accepts any language (`*`).
             displays_for_lang
                 .iter()
                 .filter(|(_, l)| {
                     requested_langs.is_empty()
+                        || any_language
                         || match (l.as_deref(), cs_language.as_deref()) {
                             (None, _) => true,
                             (Some(stored), Some(default)) => {
@@ -853,7 +850,7 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
 
     // Determine whether the CS has any display in any of the requested
     // languages. `displayLanguage` may be a comma-separated list.
-    let has_display_in_lang: bool = if requested_langs.is_empty() {
+    let has_display_in_lang: bool = if requested_langs.is_empty() || any_language {
         true
     } else {
         displays_for_lang
@@ -5803,7 +5800,15 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     // valid as a whole, and each coding gets a note of its own, as for a
     // stored value set (`membership/membership-listed-excluded-codeableconcept`).
     if let (RequestPath::CodeableConcept, Some(cc)) = (req_path, cc_value.as_ref()) {
-        return Ok(inline_codeable_concept_miss(state, &ctx, cc, &vs_label).await);
+        return Ok(inline_codeable_concept_miss(
+            state,
+            &ctx,
+            cc,
+            &value_set.resource,
+            &vs_label,
+            answered_from_stored.then_some(tx_resources.as_slice()),
+        )
+        .await);
     }
 
     // Membership miss for every coding — echo the FIRST input coding (matching
@@ -5899,10 +5904,15 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             // A code of a fragment that a filter of the value set does not
             // select: the complete code system may say otherwise, so the code
             // is not refused (`membership/membership-fragment-filter-not-known`).
-            if cs_resp.result {
+            // A stored expansion settles membership by itself.
+            if cs_resp.result && !answered_from_stored {
+                let in_fragment = !cs_resp
+                    .issues
+                    .iter()
+                    .any(|i| i.message_id.as_deref() == Some("UNKNOWN_CODE_IN_FRAGMENT"));
                 if let Some(filter) =
-                    fragment_filter_may_select(state, &ctx, &value_set.resource, sys, &in_code)
-                        .await
+                    fragment_filter_may_select(state, &ctx, value_set, sys, &in_code, in_fragment)
+                        .await?
                 {
                     let resp = ValidateCodeResponse {
                         result: true,
@@ -6030,62 +6040,149 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     Ok(value)
 }
 
+/// How many different includes [`fragment_filter_may_select`] tries.
+const MAX_FRAGMENT_INCLUDES: usize = 8;
+
 /// The filter of `value_set` that may select `code` of `system` although the
-/// value set does not have it, as `property op value`: when `system` is a
+/// value set does not have it, as `property op value`. When `system` is a
 /// fragment (`content = fragment`), a filter of an include of it is decided
-/// on the codes the fragment has, and the complete code system may have more
-/// of the hierarchy or properties the filter reads. `None` when `system` is
-/// not a fragment, when no include of it has a filter, or when an exclude
-/// lists the code.
+/// on what the fragment has, and the complete code system may have more of
+/// the hierarchy or the properties the filter reads.
+///
+/// The filter has to be the only reason the code is not in the value set:
+/// with the include listing the code in place of the filter, the value set
+/// has it. `None` otherwise, so for a code that the filter does select and
+/// that an exclude, or a value set the include is intersected with, leaves
+/// out.
+///
+/// A code the fragment does not have (`in_fragment` is false) is in no
+/// expansion. It may be selected unless the value set names another value
+/// set that decides, or an exclude lists it.
 async fn fragment_filter_may_select<B: TerminologyBackend>(
     state: &AppState<B>,
     ctx: &TenantContext,
-    value_set: &Value,
+    value_set: &InlineValueSet,
     system: &str,
     code: &str,
-) -> Option<String> {
-    let clauses = |name: &str| {
-        value_set["compose"][name]
+    in_fragment: bool,
+) -> Result<Option<String>, HtsError> {
+    let is_filled = |include: &Value, key: &str| {
+        include[key]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    };
+    let Some(includes) = value_set.resource["compose"]["include"].as_array() else {
+        return Ok(None);
+    };
+    let may_be_excluded = value_set.resource["compose"]["exclude"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|exclude| {
+            is_filled(exclude, "valueSet")
+                || (exclude["system"].as_str() == Some(system)
+                    && exclude["concept"].as_array().is_some_and(|items| {
+                        items.iter().any(|c| c["code"].as_str() == Some(code))
+                    }))
+        });
+    // Includes that differ in their filter only give one answer.
+    let mut tried: Vec<&Value> = Vec::new();
+    for include in includes {
+        if include["system"].as_str() != Some(system)
+            || !is_filled(include, "filter")
+            || is_filled(include, "concept")
+            || tried.iter().any(|other| {
+                other["version"] == include["version"] && other["valueSet"] == include["valueSet"]
+            })
+        {
+            continue;
+        }
+        if tried.is_empty() && !is_fragment(state, ctx, system, None).await? {
+            return Ok(None);
+        }
+        if tried.len() == MAX_FRAGMENT_INCLUDES {
+            break;
+        }
+        tried.push(include);
+
+        let version = if in_fragment {
+            match expanded_version(state, ctx, value_set, include, system, code).await? {
+                Some(version) => version,
+                None => continue,
+            }
+        } else if may_be_excluded || is_filled(include, "valueSet") {
+            continue;
+        } else {
+            include["version"].as_str().map(str::to_string)
+        };
+        if !is_fragment(state, ctx, system, version).await? {
+            continue;
+        }
+        let described: Vec<String> = include["filter"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|clause| clause["system"].as_str() == Some(system))
+            .map(|filter| {
+                let part = |key: &str| filter[key].as_str().unwrap_or_default();
+                format!("{} {} {}", part("property"), part("op"), part("value"))
+            })
+            .collect();
+        return Ok(Some(described.join(" and ")));
+    }
+    Ok(None)
+}
+
+/// The code system version (`None` inside when it has none) that `value_set`
+/// takes `code` of `system` from when `include`, listing the code in place
+/// of its filter, is its only include. `None` when it does not have the code
+/// then.
+async fn expanded_version<B: TerminologyBackend>(
+    state: &AppState<B>,
+    ctx: &TenantContext,
+    value_set: &InlineValueSet,
+    include: &Value,
+    system: &str,
+    code: &str,
+) -> Result<Option<Option<String>>, HtsError> {
+    let mut listing = include.clone();
+    if let Some(listing) = listing.as_object_mut() {
+        listing.remove("filter");
+        listing.insert("concept".into(), json!([{"code": code}]));
+    }
+    let mut resource = value_set.resource.clone();
+    resource["compose"]["include"] = json!([listing]);
+    let listed = InlineValueSet {
+        tx_resources: value_set.tx_resources.clone(),
+        default_value_set_versions: value_set.default_value_set_versions.clone(),
+        use_supplements: value_set.use_supplements.clone(),
+        ..InlineValueSet::new(resource)
     };
-    let excluded = clauses("exclude").any(|clause| {
-        clause["concept"]
-            .as_array()
-            .is_some_and(|concepts| concepts.iter().any(|c| c["code"].as_str() == Some(code)))
-    });
-    if excluded {
-        return None;
+    match listed.expansion(state, ctx).await {
+        Ok(expansion) => Ok(expansion
+            .find(Some(system), code)
+            .map(|entry| entry.version.clone())),
+        Err(HtsError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
     }
-    let filters = clauses("include")
-        .filter_map(|clause| clause["filter"].as_array())
-        .find(|filters| !filters.is_empty())?;
-    let code_systems = CodeSystemOperations::search(
-        state.backend(),
-        ctx,
-        crate::types::ResourceSearchQuery {
-            url: Some(system.to_string()),
-            ..Default::default()
-        },
-    )
-    .await
-    .ok()?;
-    if !code_systems
+}
+
+/// Whether the code system `system` is a fragment: in `version`, or in any
+/// version when none is given.
+async fn is_fragment<B: TerminologyBackend>(
+    state: &AppState<B>,
+    ctx: &TenantContext,
+    system: &str,
+    version: Option<String>,
+) -> Result<bool, HtsError> {
+    let query = crate::types::ResourceSearchQuery {
+        url: Some(system.to_string()),
+        version,
+        ..Default::default()
+    };
+    Ok(CodeSystemOperations::search(state.backend(), ctx, query)
+        .await?
         .iter()
-        .any(|cs| cs["content"].as_str() == Some("fragment"))
-    {
-        return None;
-    }
-    let described: Vec<String> = filters
-        .iter()
-        .map(|filter| {
-            let part = |key: &str| filter[key].as_str().unwrap_or_default();
-            format!("{} {} {}", part("property"), part("op"), part("value"))
-        })
-        .collect();
-    Some(described.join(" and "))
+        .any(|cs| cs["content"].as_str() == Some("fragment")))
 }
 
 /// Whether `code` is in a code space that `system` reserves: a code of the
@@ -6106,15 +6203,28 @@ async fn in_reserved_code_space<B: TerminologyBackend>(
 /// The answer of `ValueSet/$validate-code` against an inline value set,
 /// named `vs_label` in messages, when no coding of the CodeableConcept `cc`
 /// is in it: the `TX_GENERAL_CC_ERROR_MESSAGE` error, then for each coding
-/// the error of its code system when that does not have the code, and a
-/// `this-code-not-in-vs` note.
+/// the error of its code system when that does not have the code, or when the
+/// server does not have the code system, and a `this-code-not-in-vs` note.
+///
+/// An unknown code system is named in `x-unknown-system`. When `value_set`
+/// takes codes of it that only the code system can tell, it may be why the
+/// result is false: it is named in `x-caused-by-unknown-system`, and nothing
+/// is said about the membership of the coding, as for a stored value set.
+///
+/// `stored_with` is `Some` when a stored expansion gave the answer: it
+/// settles membership by itself. Its items are the `tx-resource`s of the
+/// request, whose code systems are not unknown.
 async fn inline_codeable_concept_miss<B: TerminologyBackend>(
     state: &AppState<B>,
     ctx: &TenantContext,
     cc: &Value,
+    value_set: &Value,
     vs_label: &str,
+    stored_with: Option<&[Value]>,
 ) -> Value {
     let inputs = codeable_concept_codings(cc);
+    let mut unknown_systems: Vec<String> = Vec::new();
+    let mut causing_systems: Vec<String> = Vec::new();
     let mut issues = vec![ValidationIssue {
         severity: "error".into(),
         fhir_code: "code-invalid".into(),
@@ -6129,6 +6239,43 @@ async fn inline_codeable_concept_miss<B: TerminologyBackend>(
             continue;
         };
         let code_path = format!("{}.code", cc_coding_path(input.index));
+        // A failure to answer does not make the code system unknown.
+        let known = CodeSystemOperations::code_system_exists(state.backend(), ctx, system)
+            .await
+            .unwrap_or(true)
+            || stored_with.is_some_and(|supplied| {
+                super::stored_expansion::supplied_code_system(supplied, system, None).is_some()
+            });
+        if !known {
+            issues.push(cc_unknown_system_issue(
+                input.index,
+                system,
+                input.version.as_deref(),
+                "error",
+            ));
+            let includes_system =
+                value_set["compose"]["include"]
+                    .as_array()
+                    .is_some_and(|includes| {
+                        includes
+                            .iter()
+                            .any(|include| include["system"].as_str() == Some(system))
+                    });
+            let causes = stored_with.is_none()
+                && includes_system
+                && enumerated_membership(value_set, system, code) != Some(Enumerated::NotListed);
+            let systems = if causes {
+                &mut causing_systems
+            } else {
+                &mut unknown_systems
+            };
+            if !systems.iter().any(|s| s == system) {
+                systems.push(system.to_string());
+            }
+            if causes {
+                continue;
+            }
+        }
         let request = ValidateCodeRequest {
             selected_value_set_id: None,
             url: None,
@@ -6146,7 +6293,9 @@ async fn inline_codeable_concept_miss<B: TerminologyBackend>(
         };
         // A failure to answer is not a finding about the code, and a code in
         // a code space the code system reserves is one of its codes.
-        if let Ok(answer) = CodeSystemOperations::validate_code(state.backend(), ctx, request).await
+        if known
+            && let Ok(answer) =
+                CodeSystemOperations::validate_code(state.backend(), ctx, request).await
             && !in_reserved_code_space(state, ctx, system, code).await
         {
             issues.extend(
@@ -6175,7 +6324,16 @@ async fn inline_codeable_concept_miss<B: TerminologyBackend>(
     }
     // Codings with no system or no code.
     issues.extend(cc_problem_issues(&inputs, vs_label));
-    unvalidated_response(None, None, Some(cc), issues, &[])
+    if !causing_systems.is_empty() {
+        // Whether a coding is in the value set cannot be said.
+        issues.retain(|i| i.message_id.as_deref() != Some("TX_GENERAL_CC_ERROR_MESSAGE"));
+    }
+    let mut extra = unknown_system_params("x-unknown-system", &unknown_systems);
+    extra.extend(unknown_system_params(
+        "x-caused-by-unknown-system",
+        &causing_systems,
+    ));
+    unvalidated_response(None, None, Some(cc), issues, &extra)
 }
 
 /// Core validate-code logic for `ValueSet/$validate-code`.

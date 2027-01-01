@@ -313,10 +313,15 @@ async fn assert_inline_miss_reports_an_unknown_code(app: App) {
 /// not in the value set.
 async fn assert_fragment_filter_may_select(app: App) {
     let system = "http://example.org/4354/fragment-filter/cs";
-    for (content, result) in [("fragment", true), ("complete", false)] {
+    for (content, code, result) in [
+        ("fragment", "b", true),
+        // Not in the fragment either.
+        ("fragment", "z", true),
+        ("complete", "b", false),
+    ] {
         let response = app
             .validate(json!([
-                coding(system, "b"),
+                coding(system, code),
                 inline(value_set(
                     "http://example.org/4354/fragment-filter/vs",
                     json!({"include": [{
@@ -340,7 +345,7 @@ async fn assert_fragment_filter_may_select(app: App) {
                     "warning".to_string(),
                     "code-comment".to_string(),
                     format!(
-                        "The code 'b' is not selected by the filter 'concept is-a a' in the \
+                        "The code '{code}' is not selected by the filter 'concept is-a a' in the \
                          CodeSystem '{system}' - note that the code system is labeled as a \
                          fragment, so the filter may select the code in the complete code system"
                     ),
@@ -348,6 +353,181 @@ async fn assert_fragment_filter_may_select(app: App) {
                 "{response}"
             );
         }
+    }
+}
+
+/// A fragment does not make a code valid that the filter of an inline value
+/// set does select and the value set leaves out, or that the stored expansion
+/// the answer comes from does not have.
+async fn assert_fragment_filter_does_not_undo_an_exclusion(app: App) {
+    let system = "http://example.org/4354/fragment-excluded/cs";
+    let url = "http://example.org/4354/fragment-excluded/vs";
+    let only = |code: &str| {
+        value_set(
+            &format!("http://example.org/4354/fragment-excluded/only-{code}"),
+            json!({"include": [{"system": system, "concept": [{"code": code}]}]}),
+        )
+    };
+    let is_a = |code: &str| json!([{"property": "concept", "op": "is-a", "value": code}]);
+    let include = json!({"system": system, "filter": is_a("a")});
+    let mut intersected = include.clone();
+    intersected["valueSet"] = json!(["http://example.org/4354/fragment-excluded/only-a"]);
+    // Its compose cannot be used, for a code system nobody has, so the
+    // expansion it carries says what is in it.
+    let mut stored = value_set(
+        url,
+        json!({"include": [
+            include.clone(),
+            {"system": "http://example.org/4354/fragment-excluded/not-here"},
+        ]}),
+    );
+    stored["expansion"] = json!({
+        "identifier": "urn:uuid:5a0f8f0e-0d0e-4f0a-9d5e-2b1f6a3c7e98",
+        "timestamp": "2026-12-01T00:00:00Z",
+        "total": 1,
+        "parameter": [{"name": "used-codesystem", "valueUri": format!("{system}|1.0.0")}],
+        "contains": [{"system": system, "version": "1.0.0", "code": "a", "display": "A"}],
+    });
+    for (case, code, value_set) in [
+        (
+            "exclude by filter",
+            "a1",
+            value_set(
+                url,
+                json!({
+                    "include": [include.clone()],
+                    "exclude": [{"system": system, "filter": is_a("a1")}],
+                }),
+            ),
+        ),
+        (
+            "exclude by code",
+            "a1",
+            value_set(
+                url,
+                json!({
+                    "include": [include.clone()],
+                    "exclude": [{"system": system, "concept": [{"code": "a1"}]}],
+                }),
+            ),
+        ),
+        (
+            "exclude by value set",
+            "a1",
+            value_set(
+                url,
+                json!({
+                    "include": [include.clone()],
+                    "exclude": [{"valueSet": ["http://example.org/4354/fragment-excluded/only-a1"]}],
+                }),
+            ),
+        ),
+        (
+            "not selected, and excluded",
+            "b",
+            value_set(
+                url,
+                json!({
+                    "include": [include.clone()],
+                    "exclude": [{"system": system, "filter": is_a("b")}],
+                }),
+            ),
+        ),
+        (
+            "not in the fragment, and excluded",
+            "z",
+            value_set(
+                url,
+                json!({
+                    "include": [include.clone()],
+                    "exclude": [{"system": system, "concept": [{"code": "z"}]}],
+                }),
+            ),
+        ),
+        (
+            "intersected with a value set",
+            "a1",
+            value_set(url, json!({"include": [intersected]})),
+        ),
+        ("stored expansion", "b", stored),
+    ] {
+        let response = app
+            .validate(json!([
+                coding(system, code),
+                inline(value_set),
+                supplied(simple(system, "fragment")),
+                supplied(only("a")),
+                supplied(only("a1")),
+            ]))
+            .await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(false)),
+            "{case}: {response}"
+        );
+        assert!(
+            !message_ids(&response).contains(&"VALUESET_FILTER_FRAGMENT".to_string()),
+            "{case}: {response}"
+        );
+    }
+}
+
+/// A CodeableConcept none of whose codings is in an inline value set, with a
+/// coding of a code system this server does not have: the unknown code
+/// system is reported, as the cause when the value set takes codes of it
+/// that only the code system can tell.
+async fn assert_inline_codeable_concept_miss_reports_an_unknown_system(app: App) {
+    let system = "http://example.org/4354/cc-unknown/cs";
+    let unknown = "http://example.org/4354/cc-unknown/not-here";
+    let include = json!({"system": system, "concept": [{"code": "a"}]});
+    for (case, includes, parameter) in [
+        ("not included", json!([include.clone()]), "x-unknown-system"),
+        (
+            "listed, without the code",
+            json!([include.clone(), {"system": unknown, "concept": [{"code": "y"}]}]),
+            "x-unknown-system",
+        ),
+        (
+            "included whole",
+            json!([include.clone(), {"system": unknown}]),
+            "x-caused-by-unknown-system",
+        ),
+    ] {
+        let response = app
+            .validate(json!([
+                {"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                    {"system": system, "code": "b"},
+                    {"system": unknown, "code": "x"},
+                ]}},
+                inline(value_set(
+                    "http://example.org/4354/cc-unknown/vs",
+                    json!({"include": includes}),
+                )),
+                supplied(simple(system, "complete")),
+            ]))
+            .await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(false)),
+            "{case}: {response}"
+        );
+        for name in ["x-unknown-system", "x-caused-by-unknown-system"] {
+            assert_eq!(
+                value(&response, name),
+                (name == parameter).then_some(&json!(unknown)),
+                "{case}: {response}"
+            );
+        }
+        let ids = message_ids(&response);
+        assert!(
+            ids.contains(&"UNKNOWN_CODESYSTEM".to_string()),
+            "{case}: {response}"
+        );
+        assert_eq!(
+            ids.contains(&"TX_GENERAL_CC_ERROR_MESSAGE".to_string()),
+            parameter == "x-unknown-system",
+            "{case}: {response}"
+        );
     }
 }
 
@@ -460,6 +640,17 @@ async fn assert_display_language_matches_by_language_tag(app: App) {
     assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
     assert_eq!(issues(&response), [], "{response}");
 
+    // A weight is not part of the tag, and `*` accepts any language.
+    for language in ["fi;q=0.8", "*", "de, *;q=0.1"] {
+        let response = app.validate(request(language)).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(true)),
+            "{language}: {response}"
+        );
+        assert_eq!(issues(&response), [], "{language}: {response}");
+    }
+
     let response = app.validate(request("fil")).await;
     assert_eq!(
         value(&response, "result"),
@@ -563,6 +754,8 @@ on_both_stores! {
     assert_inline_codeable_concept_miss => inline_codeable_concept_miss_sqlite, inline_codeable_concept_miss_postgres;
     assert_inline_miss_reports_an_unknown_code => inline_miss_reports_an_unknown_code_sqlite, inline_miss_reports_an_unknown_code_postgres;
     assert_fragment_filter_may_select => fragment_filter_may_select_sqlite, fragment_filter_may_select_postgres;
+    assert_fragment_filter_does_not_undo_an_exclusion => fragment_filter_does_not_undo_an_exclusion_sqlite, fragment_filter_does_not_undo_an_exclusion_postgres;
+    assert_inline_codeable_concept_miss_reports_an_unknown_system => inline_codeable_concept_miss_reports_an_unknown_system_sqlite, inline_codeable_concept_miss_reports_an_unknown_system_postgres;
     assert_stored_expansion_miss_names_the_highest_supplied_version => stored_expansion_miss_names_the_highest_supplied_version_sqlite, stored_expansion_miss_names_the_highest_supplied_version_postgres;
     assert_no_display_and_no_designation => no_display_and_no_designation_sqlite, no_display_and_no_designation_postgres;
     assert_display_language_matches_by_language_tag => display_language_matches_by_language_tag_sqlite, display_language_matches_by_language_tag_postgres;
