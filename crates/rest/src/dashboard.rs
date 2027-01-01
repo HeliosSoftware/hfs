@@ -3335,6 +3335,7 @@ mod tests {
                 lease: &ManifestLease,
                 files: &[SubmitFileRecord],
                 terminal: ManifestPublicationStatus,
+                index_pending: Option<&[String]>,
             ) -> Result<ManifestPublicationResult, LeaseError>;
             async fn finish_manifest(lease: &ManifestLease) -> Result<(), LeaseError>;
             async fn fail_manifest(

@@ -3,7 +3,7 @@
 //! Provides the ability to rebuild search indexes for existing resources
 //! when new SearchParameters are added or when indexes need to be repaired.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -19,11 +19,16 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 use uuid::Uuid;
 
 use crate::core::DeferredReindexContext;
+use crate::core::bulk_submit_worker::ResumedRebuilds;
 use crate::error::StorageResult;
 use crate::tenant::TenantContext;
 use crate::types::StoredResource;
 
 use super::errors::ReindexError;
+use super::reindex_checkpoint::{
+    CheckpointProgress, CheckpointScope, CheckpointWalk, IndexState, IndexStates,
+    ReindexCheckpoint, StreamCheckpoint, checkpoint_fingerprint,
+};
 use super::reindex_stats::{
     JobSummary, OUTCOME_CANCELLED, OUTCOME_COMPLETED, OUTCOME_FAILED, PageRecord, PhaseMillis,
     ProgressSnapshot, RecordedPage, ReindexRunStats, TypeStarted, TypeSummary, millis, per_second,
@@ -535,6 +540,23 @@ pub trait ReindexSource: Send + Sync {
         let _ = (tenant, resource_types, since);
         Ok(None)
     }
+
+    /// Refreshes the statistics the store plans searches with, once a rebuild
+    /// is over: of whole types when the run ends, of named resources when the
+    /// automatic driver has no more of them queued. Best-effort: a failure is
+    /// logged and does not fail the rebuild. The default does nothing.
+    ///
+    /// Without `force` the store may keep statistics it finds usable, because
+    /// refreshing those of a large store takes far longer than a small rebuild.
+    /// It cannot tell every stale one, so a large rebuild forces it, and so does the
+    /// last of those a restarted server resumes.
+    ///
+    /// On the source because it is the primary, which still answers part of a
+    /// search when only Elasticsearch is a [`ReindexTarget`]. A source that
+    /// wraps another has to forward it.
+    async fn refresh_planner_statistics(&self, force: bool) {
+        let _ = force;
+    }
 }
 
 /// A backend that maintains a search index which can be rebuilt.
@@ -745,6 +767,23 @@ pub trait ReindexTarget: Send + Sync {
             .await
     }
 
+    /// Which physical index this writer keeps `resource_type` in and how far it
+    /// was written, if that index can be lost, replaced or set back without the
+    /// store that keeps the rebuild's checkpoint taking part (#4342). Every write
+    /// acknowledged before the call is counted. A writer that creates the index
+    /// on demand creates it here, so that the answer holds for the pages written
+    /// next.
+    ///
+    /// `None`, the default, is for an index next to the checkpoint: they are lost
+    /// and restored together.
+    async fn index_state(
+        &self,
+        _tenant: &TenantContext,
+        _resource_type: &str,
+    ) -> StorageResult<Option<IndexState>> {
+        Ok(None)
+    }
+
     /// Enters bulk index rebuild mode for a run that asked for it
     /// (`ReindexRequest::bulk_index_rebuild`): a writer that maintains
     /// secondary indexes row by row may drop them here and build them in
@@ -759,6 +798,15 @@ pub trait ReindexTarget: Send + Sync {
 
     /// Leaves bulk index rebuild mode; see [`Self::begin_bulk_index_rebuild`].
     async fn end_bulk_index_rebuild(&self) -> StorageResult<()> {
+        Ok(())
+    }
+
+    /// Builds the indexes an earlier run dropped and could not build again,
+    /// without dropping any. For a run that asked for bulk index rebuild mode
+    /// and does not enter it: the retry of a run whose
+    /// [`Self::end_bulk_index_rebuild`] failed has no page left to write, and
+    /// must not complete over missing indexes (#4342).
+    async fn restore_bulk_indexes(&self) -> StorageResult<()> {
         Ok(())
     }
 
@@ -1705,8 +1753,494 @@ impl AutomaticReindexLimits {
 /// record it simply never resumes, as before.
 #[async_trait]
 pub trait DeferredReindexLedger: Send + Sync {
-    /// The rebuild this manifest owed has run: drop the marker.
-    async fn rebuild_finished(&self, tenant: &TenantContext, manifest_id: &str);
+    /// The rebuild this manifest owed has run: drop the marker. Returns
+    /// whether the marker is gone.
+    async fn rebuild_finished(&self, tenant: &TenantContext, manifest_id: &str) -> bool;
+
+    /// The stored progress of the tenant's automatic rebuild (#4342). The
+    /// checkpoint methods default to storing nothing, which makes an
+    /// interrupted rebuild start over; [`super::reindex_checkpoint`] says what
+    /// an implementation has to guarantee.
+    async fn load_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        let _ = tenant;
+        Ok(None)
+    }
+
+    /// Replaces the tenant's checkpoint, or with `continues` only the one that
+    /// run still owns. Returns whether it was stored.
+    async fn begin_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
+    ) -> StorageResult<bool> {
+        let (_, _, _) = (tenant, checkpoint, continues);
+        Ok(false)
+    }
+
+    /// Overwrites the progress if `run_id` still owns the checkpoint, and
+    /// returns whether it did.
+    async fn save_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        let (_, _, _) = (tenant, run_id, progress);
+        Ok(false)
+    }
+
+    /// Deletes the checkpoint if `run_id` still owns it.
+    async fn clear_checkpoint(&self, tenant: &TenantContext, run_id: &str) -> StorageResult<()> {
+        let (_, _) = (tenant, run_id);
+        Ok(())
+    }
+}
+
+/// How often a running rebuild stores its progress (#4342). A hard stop costs
+/// at most this much repeated work per run; the first page and the end of
+/// every stream are stored at once.
+const CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// What a checkpointed generation hands to its run.
+struct CheckpointPlan {
+    ledger: Arc<dyn DeferredReindexLedger>,
+    /// Every manifest the generation covers.
+    manifests: BTreeSet<String>,
+    fingerprint: String,
+    /// The stored checkpoint to continue from, already checked against the
+    /// generation. Its floor is the generation's.
+    resume: Option<ReindexCheckpoint>,
+}
+
+impl CheckpointPlan {
+    /// Takes the checkpoint to continue from over for the run `run_id`, or drops
+    /// it from the plan if it no longer holds: it was read before the run counted
+    /// its types, and something may have invalidated it since; or an index it
+    /// describes no longer holds what it counts. An error leaves the stored checkpoint
+    /// usable for the next attempt.
+    async fn take_over(
+        &mut self,
+        tenant: &TenantContext,
+        run_id: &str,
+        writers: &[Arc<dyn ReindexTarget>],
+    ) -> StorageResult<()> {
+        let Some(mut checkpoint) = self.resume.take() else {
+            return Ok(());
+        };
+        let mut replaced = false;
+        for resource_type in checkpoint.progress.types() {
+            let indexes = index_states(writers, tenant, resource_type).await?;
+            if !checkpoint.progress.is_held_by(resource_type, &indexes) {
+                replaced = true;
+                break;
+            }
+        }
+        let reason = if replaced {
+            "a search index was replaced or lost writes the checkpoint counts"
+        } else {
+            let previous = std::mem::replace(&mut checkpoint.run_id, run_id.to_string());
+            if self
+                .ledger
+                .begin_checkpoint(tenant, &checkpoint, Some(&previous))
+                .await?
+            {
+                self.resume = Some(checkpoint);
+                return Ok(());
+            }
+            "it was removed or taken over after it was read"
+        };
+        tracing::info!(
+            tenant = %tenant.tenant_id(),
+            job_id = %run_id,
+            reason,
+            "search index rebuild checkpoint discarded; starting over"
+        );
+        Ok(())
+    }
+}
+
+/// The state of the index each of `writers` keeps `resource_type` in, for those
+/// that report one ([`ReindexTarget::index_state`]).
+async fn index_states(
+    writers: &[Arc<dyn ReindexTarget>],
+    tenant: &TenantContext,
+    resource_type: &str,
+) -> StorageResult<IndexStates> {
+    let mut states = IndexStates::new();
+    for (position, writer) in writers.iter().enumerate() {
+        if let Some(state) = writer.index_state(tenant, resource_type).await? {
+            states.insert(position, state);
+        }
+    }
+    Ok(states)
+}
+
+/// How often the stored checkpoint is read before a rebuild starts without it.
+const CHECKPOINT_READ_ATTEMPTS: u32 = 4;
+
+/// Pause before attempt `n + 1` to read the checkpoint is `n` times this.
+#[cfg(not(test))]
+const CHECKPOINT_READ_BACKOFF: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const CHECKPOINT_READ_BACKOFF: Duration = Duration::from_millis(1);
+
+/// Reads the tenant's stored checkpoint. Without it the rebuild starts over, and
+/// after a power cut the store may not be up yet, so any error is retried: a
+/// checkpoint this build cannot read is `None`, not an error.
+async fn load_checkpoint_with_retry(
+    ledger: &Arc<dyn DeferredReindexLedger>,
+    tenant: &TenantContext,
+) -> StorageResult<Option<ReindexCheckpoint>> {
+    let mut attempt = 1;
+    loop {
+        match ledger.load_checkpoint(tenant).await {
+            Err(error) if attempt < CHECKPOINT_READ_ATTEMPTS => {
+                tracing::warn!(
+                    tenant = %tenant.tenant_id(),
+                    attempt,
+                    error = %error,
+                    "could not read the search index rebuild checkpoint; retrying"
+                );
+                tokio::time::sleep(CHECKPOINT_READ_BACKOFF * attempt).await;
+                attempt += 1;
+            }
+            read => return read,
+        }
+    }
+}
+
+/// Reads the tenant's stored checkpoint and decides whether a generation over
+/// `manifests` from `since` can continue from it.
+async fn plan_checkpoint(
+    ledger: &Arc<dyn DeferredReindexLedger>,
+    op: &ReindexOperation,
+    tenant: &TenantContext,
+    manifests: BTreeSet<String>,
+    since: Option<DateTime<Utc>>,
+) -> CheckpointPlan {
+    let fingerprint = op.checkpoint_fingerprint(tenant);
+    let resume = match load_checkpoint_with_retry(ledger, tenant).await {
+        Ok(Some(checkpoint)) => match checkpoint.discard_reason(&manifests, &fingerprint, since) {
+            None => Some(checkpoint),
+            Some(reason) => {
+                tracing::info!(
+                    tenant = %tenant.tenant_id(),
+                    reason,
+                    "search index rebuild checkpoint discarded; starting over"
+                );
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(
+                tenant = %tenant.tenant_id(),
+                error = %error,
+                "could not read the search index rebuild checkpoint; starting over"
+            );
+            None
+        }
+    };
+    CheckpointPlan {
+        ledger: ledger.clone(),
+        manifests,
+        fingerprint,
+        resume,
+    }
+}
+
+/// Deletes the tenant's checkpoint, whoever owns it, because index entries it
+/// counts as written are being cleared. A target does this itself when it keeps
+/// the checkpoint next to its index; an Elasticsearch secondary cannot, since
+/// the checkpoint is on the primary (#4342).
+async fn discard_checkpoint(
+    ledger: &Arc<dyn DeferredReindexLedger>,
+    tenant: &TenantContext,
+) -> StorageResult<()> {
+    // `clear` is fenced, so another run taking the checkpoint over between the
+    // two calls leaves it in place: look again.
+    for _ in 0..5 {
+        let Some(checkpoint) = ledger.load_checkpoint(tenant).await? else {
+            return Ok(());
+        };
+        ledger.clear_checkpoint(tenant, &checkpoint.run_id).await?;
+    }
+    match ledger.load_checkpoint(tenant).await? {
+        None => Ok(()),
+        Some(_) => Err(crate::error::StorageError::Backend(
+            crate::error::BackendError::Internal {
+                backend_name: "reindex".to_string(),
+                message: "the search index rebuild checkpoint keeps being taken over".to_string(),
+                source: None,
+            },
+        )),
+    }
+}
+
+/// Notes that the markers of `finished` are cleared, and deletes the tenant's
+/// checkpoint once no manifest it names still owes a rebuild. Until then it
+/// stays, so the generation of the remaining manifests skips what is done.
+async fn retire_checkpoint(
+    ledger: &Arc<dyn DeferredReindexLedger>,
+    tenant: &TenantContext,
+    finished: &BTreeSet<String>,
+) {
+    let retired: StorageResult<()> = async {
+        let Some(mut checkpoint) = ledger.load_checkpoint(tenant).await? else {
+            return Ok(());
+        };
+        let covered = &checkpoint.scope.manifest_ids;
+        if covered.is_disjoint(finished) {
+            return Ok(());
+        }
+        checkpoint
+            .progress
+            .finished_manifests
+            .extend(covered.intersection(finished).cloned());
+        if covered.is_subset(&checkpoint.progress.finished_manifests) {
+            ledger.clear_checkpoint(tenant, &checkpoint.run_id).await
+        } else {
+            ledger
+                .save_checkpoint(tenant, &checkpoint.run_id, &checkpoint.progress)
+                .await
+                .map(|_| ())
+        }
+    }
+    .await;
+    if let Err(error) = retired {
+        tracing::warn!(
+            tenant = %tenant.tenant_id(),
+            error = %error,
+            "could not remove the checkpoint of a finished search index rebuild"
+        );
+    }
+}
+
+/// The progress of a run as its page streams advance it, and its copy in the
+/// ledger. Saves are serialized by the state's lock, so an older snapshot never
+/// overwrites a newer one.
+struct CheckpointRecorder {
+    ledger: Arc<dyn DeferredReindexLedger>,
+    tenant: TenantContext,
+    run_id: String,
+    scope: CheckpointScope,
+    save_every: Duration,
+    writers: Vec<Arc<dyn ReindexTarget>>,
+    state: AsyncMutex<RecorderState>,
+}
+
+struct RecorderState {
+    progress: CheckpointProgress,
+    /// Types that advanced since the state of their indexes was last read.
+    advanced: BTreeSet<String>,
+    /// Types whose index could not be asked before their first page. Nothing
+    /// could tell later that it is still the same one, so they are not stored: a
+    /// restart repeats them, and only them.
+    unidentified: BTreeSet<String>,
+    last_saved: Option<Instant>,
+    /// Whether the ledger still keeps this run's checkpoint. The progress is
+    /// tracked either way: the run itself skips and closes types by it.
+    stored: bool,
+}
+
+impl CheckpointRecorder {
+    /// Records the run `run_id`: over a new checkpoint, or over the one it
+    /// continues, which [`CheckpointPlan::take_over`] already made its own. The
+    /// floor and the dirty snapshot of a continued rebuild are the original ones.
+    async fn begin(
+        plan: CheckpointPlan,
+        tenant: &TenantContext,
+        run_id: &str,
+        fresh_scope: impl FnOnce(BTreeSet<String>, String) -> CheckpointScope,
+        save_every: Duration,
+        writers: &[Arc<dyn ReindexTarget>],
+    ) -> Self {
+        let (checkpoint, stored) = if let Some(checkpoint) = plan.resume {
+            (checkpoint, true)
+        } else {
+            let checkpoint = ReindexCheckpoint {
+                run_id: run_id.to_string(),
+                scope: fresh_scope(plan.manifests, plan.fingerprint),
+                progress: CheckpointProgress::default(),
+            };
+            let begun = plan
+                .ledger
+                .begin_checkpoint(tenant, &checkpoint, None)
+                .await;
+            let stored = begun.unwrap_or_else(|error| {
+                tracing::warn!(
+                    tenant = %tenant.tenant_id(),
+                    job_id = %run_id,
+                    error = %error,
+                    "could not store a search index rebuild checkpoint; a restart during this rebuild repeats it"
+                );
+                false
+            });
+            (checkpoint, stored)
+        };
+        Self {
+            ledger: plan.ledger,
+            tenant: tenant.clone(),
+            run_id: checkpoint.run_id,
+            scope: checkpoint.scope,
+            save_every,
+            writers: writers.to_vec(),
+            state: AsyncMutex::new(RecorderState {
+                progress: checkpoint.progress,
+                advanced: BTreeSet::new(),
+                unidentified: BTreeSet::new(),
+                last_saved: None,
+                stored,
+            }),
+        }
+    }
+
+    async fn is_type_done(&self, resource_type: &str) -> bool {
+        self.state.lock().await.progress.is_type_done(resource_type)
+    }
+
+    async fn resumable_streams(&self, resource_type: &str) -> Option<Vec<StreamCheckpoint>> {
+        self.state
+            .lock()
+            .await
+            .progress
+            .resumable_streams(resource_type)
+    }
+
+    /// Starts `resource_type` over on streams that walk `walks` and write to
+    /// `indexes`, `None` if they could not be asked.
+    async fn restart_type(
+        &self,
+        resource_type: &str,
+        indexes: Option<IndexStates>,
+        walks: impl IntoIterator<Item = CheckpointWalk>,
+    ) {
+        let streams = walks
+            .into_iter()
+            .enumerate()
+            .map(|(stream, walk)| StreamCheckpoint::new(resource_type, stream as u32, walk))
+            .collect();
+        let mut state = self.state.lock().await;
+        if indexes.is_none() {
+            state.unidentified.insert(resource_type.to_string());
+        }
+        let progress = &mut state.progress;
+        progress.set_indexes(resource_type, indexes.unwrap_or_default());
+        progress.set_streams(resource_type, streams);
+    }
+
+    /// Starts one stream over and returns what it had recorded.
+    async fn restart_stream(&self, resource_type: &str, stream: u32) -> Option<StreamCheckpoint> {
+        let mut state = self.state.lock().await;
+        let row = state.progress.stream_mut(resource_type, stream)?;
+        let fresh = StreamCheckpoint::new(resource_type, stream, row.walk.clone());
+        Some(std::mem::replace(row, fresh))
+    }
+
+    /// Records a page that is in the index: the stream continues at `next`, or
+    /// ends there when it is `None`.
+    async fn advance(
+        &self,
+        resource_type: &str,
+        stream: u32,
+        next: Option<&str>,
+        processed: u64,
+        failed: u64,
+    ) {
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        let Some(row) = state.progress.stream_mut(resource_type, stream) else {
+            return;
+        };
+        row.processed += processed;
+        row.failed += failed;
+        row.cursor = next
+            .filter(|_| row.walk != CheckpointWalk::Opaque)
+            .map(str::to_string);
+        row.done = next.is_none();
+        let due = row.done
+            || state
+                .last_saved
+                .is_none_or(|saved| saved.elapsed() >= self.save_every);
+        if !state.advanced.contains(resource_type) && !state.unidentified.contains(resource_type) {
+            state.advanced.insert(resource_type.to_string());
+        }
+        if !state.stored || !due {
+            return;
+        }
+        let saved = match self.read_indexes(state).await {
+            Ok(true) => {
+                let mut progress = state.progress.clone();
+                for resource_type in &state.unidentified {
+                    progress.set_streams(resource_type, Vec::new());
+                }
+                self.ledger
+                    .save_checkpoint(&self.tenant, &self.run_id, &progress)
+                    .await
+            }
+            // This run goes on, but its progress must not outlive it.
+            Ok(false) => {
+                tracing::warn!(
+                    tenant = %self.tenant.tenant_id(),
+                    job_id = %self.run_id,
+                    "a search index was replaced or lost writes during its rebuild; discarding the rebuild's checkpoint"
+                );
+                self.ledger
+                    .clear_checkpoint(&self.tenant, &self.run_id)
+                    .await
+                    .map(|()| false)
+            }
+            Err(error) => Err(error),
+        };
+        match saved {
+            Ok(true) => {}
+            Ok(false) => {
+                state.stored = false;
+                tracing::info!(
+                    tenant = %self.tenant.tenant_id(),
+                    job_id = %self.run_id,
+                    "the search index rebuild checkpoint was removed or taken over; continuing without it"
+                );
+            }
+            Err(error) => tracing::warn!(
+                tenant = %self.tenant.tenant_id(),
+                job_id = %self.run_id,
+                error = %error,
+                "could not save the search index rebuild checkpoint"
+            ),
+        }
+        // A failed save waits for the next interval too.
+        state.last_saved = Some(Instant::now());
+    }
+
+    /// Reads how far the indexes of every type that advanced were written, now
+    /// that its pages are there. `false` if one no longer holds what it did.
+    async fn read_indexes(&self, state: &mut RecorderState) -> StorageResult<bool> {
+        while let Some(resource_type) = state.advanced.first() {
+            let indexes = index_states(&self.writers, &self.tenant, resource_type).await?;
+            if !state.progress.is_held_by(resource_type, &indexes) {
+                return Ok(false);
+            }
+            state.progress.set_indexes(resource_type, indexes);
+            state.advanced.pop_first();
+        }
+        Ok(true)
+    }
+
+    /// Whether everything the scope's dirty snapshot stands for was rebuilt
+    /// without a failure, over all the runs that shared the checkpoint.
+    async fn covers_dirty_snapshot(&self) -> bool {
+        let state = self.state.lock().await;
+        self.scope
+            .resource_types
+            .iter()
+            .all(|resource_type| state.progress.is_type_done(resource_type))
+            && state.progress.streams.iter().all(|s| s.failed == 0)
+    }
 }
 
 /// What [`AutomaticReindexCoordinator::enqueue`] needs to start, or merge
@@ -1741,7 +2275,18 @@ pub(crate) struct AutomaticRunOptions {
     pub(crate) batch_bytes: u64,
     /// `ReindexRequest::streams` for the runs the hook starts (`0` = auto).
     pub(crate) streams: u32,
+    /// Resources one generation takes from the manifests that named theirs. A
+    /// single manifest with more is still taken whole.
+    pub(crate) max_resources: usize,
 }
+
+/// As many as one manifest names at most by default
+/// (`HFS_BULK_SUBMIT_REINDEX_IDS_MAX`).
+const DEFAULT_MAX_GENERATION_RESOURCES: usize = 50_000;
+
+/// How many named resources may be queued before a restarted server waits with
+/// the next pending manifest, so that it does not hold every id in memory.
+const MAX_QUEUED_RESOURCES: usize = 1_000_000;
 
 impl Default for AutomaticRunOptions {
     fn default() -> Self {
@@ -1751,6 +2296,7 @@ impl Default for AutomaticRunOptions {
             bulk_index_rebuild_since: false,
             batch_bytes: 0,
             streams: 0,
+            max_resources: DEFAULT_MAX_GENERATION_RESOURCES,
         }
     }
 }
@@ -1792,23 +2338,60 @@ impl PendingSince {
     }
 }
 
+/// The whole types one manifest asked for.
+#[derive(Default)]
+struct TypeRequest {
+    types: BTreeSet<String>,
+    /// How far back they are read (#945 L3).
+    since: PendingSince,
+}
+
+/// Pending whole types by the manifest that owes them; `None` collects the
+/// requests that named no manifest.
+type TypeRequests = BTreeMap<Option<String>, TypeRequest>;
+
+/// Whether a rebuild of types is no larger than one that names its resources:
+/// what a small submission gets if it keeps no receipts
+/// (`HFS_BULK_SUBMIT_RECEIPT_MODE=errors_only`). Its planner statistics are then
+/// refreshed as after those, not on every submission.
+fn rebuilds_little(since: Option<DateTime<Utc>>, processed: u64) -> bool {
+    since.is_some() && processed <= DEFAULT_MAX_GENERATION_RESOURCES as u64
+}
+
+/// What a generation over all of `requests` rebuilds: every type, from the
+/// earliest floor ([`PendingSince::merge`]).
+fn merged_type_request(requests: &TypeRequests) -> TypeRequest {
+    let mut merged = TypeRequest::default();
+    for request in requests.values() {
+        merged.types.extend(request.types.iter().cloned());
+        merged.since = merged.since.merge(request.since.floor());
+    }
+    merged
+}
+
+/// Resources to rebuild one by one: what a manifest's receipts named for its
+/// deferred rebuild (#945 L3), or what a finished generation failed on
+/// transiently (#1125).
+struct ResourceRequest {
+    /// The manifests that are not rebuilt until these resources are.
+    manifests: BTreeSet<String>,
+    resources: BTreeSet<ResourceRef>,
+    /// A manifest named these, so the generation gets the same one retry a
+    /// whole-type generation gets. A pure retry is not retried again.
+    first_attempt: bool,
+}
+
 #[derive(Default)]
 struct AutomaticTenantState {
-    pending_types: BTreeSet<String>,
-    /// How far back the pending whole-type generation reads (#945 L3). Merged
-    /// like `pending_types`, not replaced like `context`: see
-    /// [`PendingSince::merge`].
-    since: PendingSince,
-    /// Resources a finished generation failed on transiently, queued for a
-    /// retry that covers only them (#1125) — or the resources a manifest's
-    /// receipts named for its deferred rebuild (#945 L3). A resource
-    /// generation that fails is not retried again.
-    pending_resources: BTreeSet<ResourceRef>,
-    /// Whether `pending_resources` holds resources a request named (a
-    /// manifest's receipts), not only the retry of a failed generation. Such
-    /// a resource generation is a first attempt and gets the same one retry
-    /// a whole-type generation gets; a pure retry is not retried again.
-    pending_resources_first_attempt: bool,
+    /// Merged into one generation when the driver takes them, not replaced like
+    /// `context`. They are kept apart until then because a generation that
+    /// continues a checkpoint takes only the manifests it names (#4342).
+    type_requests: TypeRequests,
+    /// Individual resources, queued per manifest so that a generation takes
+    /// whole manifests, no more than [`AutomaticRunOptions::max_resources`],
+    /// and clears their markers when it ends: a stop then repeats one
+    /// generation, not every manifest that was pending (#4342).
+    resource_requests: VecDeque<ResourceRequest>,
     next_generation: u64,
     consecutive_failures: u8,
     /// The most recent request merged into the pending generation. Only its
@@ -1817,9 +2400,11 @@ struct AutomaticTenantState {
     context: DeferredReindexContext,
     /// Every manifest whose "still owes a rebuild" marker the pending
     /// generation clears when it ends (#1213). A merge adds to it, like
-    /// `pending_types`, instead of replacing it the way `context` is.
+    /// `type_requests`, instead of replacing it the way `context` is.
     owed_manifests: BTreeSet<String>,
     options: AutomaticRunOptions,
+    /// One entry per manifest merged so far that a restarted server resumes.
+    resumed: Vec<ResumedRebuilds>,
     waiting_for_generation: bool,
     /// Where to clear the "still owes a rebuild" marker once a generation
     /// finishes (#1125).
@@ -1846,14 +2431,125 @@ impl AutomaticTenantState {
         context: &DeferredReindexContext,
     ) {
         if !types.is_empty() {
-            self.since = self.since.merge(context.ingested_since);
-            self.pending_types.extend(types);
+            self.request_types(context.manifest_id.clone(), types, context.ingested_since);
         }
         if !resources.is_empty() {
-            self.pending_resources_first_attempt = true;
+            let manifests: BTreeSet<String> = context.manifest_id.iter().cloned().collect();
+            match self
+                .resource_requests
+                .iter_mut()
+                .find(|request| request.first_attempt && request.manifests == manifests)
+            {
+                Some(request) => request.resources.extend(resources),
+                None => self.resource_requests.push_back(ResourceRequest {
+                    manifests,
+                    resources,
+                    first_attempt: true,
+                }),
+            }
         }
-        self.pending_resources.extend(resources);
         self.owe_manifest(context);
+        self.resumed.extend(context.resumed.clone());
+    }
+
+    fn queued_resources(&self) -> usize {
+        self.resource_requests
+            .iter()
+            .map(|request| request.resources.len())
+            .sum()
+    }
+
+    /// Takes the resources of the next generation: whole requests, oldest
+    /// first, up to `max` resources, but at least one request. Retries are not
+    /// mixed with first attempts.
+    fn take_resource_requests(&mut self, max: usize) -> Option<ResourceRequest> {
+        let mut taken = self.resource_requests.pop_front()?;
+        while let Some(next) = self.resource_requests.pop_front_if(|next| {
+            next.first_attempt == taken.first_attempt
+                && taken.resources.len() + next.resources.len() <= max
+        }) {
+            taken.manifests.extend(next.manifests);
+            taken.resources.extend(next.resources);
+        }
+        Some(taken)
+    }
+
+    /// Queues the retry of `resources`, which a generation over `manifests`
+    /// failed on. It goes first, so that those manifests finish before others
+    /// begin.
+    fn retry_resources(&mut self, manifests: BTreeSet<String>, resources: Vec<ResourceRef>) {
+        self.resource_requests.push_front(ResourceRequest {
+            manifests,
+            resources: resources.into_iter().collect(),
+            first_attempt: false,
+        });
+    }
+
+    /// Takes the markers the generation about to start clears when it ends:
+    /// those of the manifests that have nothing else queued.
+    fn take_finishing_manifests(&mut self) -> BTreeSet<String> {
+        let owed = std::mem::take(&mut self.owed_manifests);
+        let (queued, finishing) = owed.into_iter().partition(|manifest| {
+            self.type_requests.contains_key(&Some(manifest.clone()))
+                || self
+                    .resource_requests
+                    .iter()
+                    .any(|request| request.manifests.contains(manifest))
+        });
+        self.owed_manifests = queued;
+        finishing
+    }
+
+    fn request_types(
+        &mut self,
+        manifest: Option<String>,
+        types: impl IntoIterator<Item = String>,
+        since: Option<DateTime<Utc>>,
+    ) {
+        let request = self.type_requests.entry(manifest).or_default();
+        request.types.extend(types);
+        request.since = request.since.merge(since);
+    }
+
+    /// Takes the type requests of the next generation: all of them, or only
+    /// those of the manifests `checkpoint` names if anything else is pending
+    /// next to them. The others' resources may be behind its cursors, so one
+    /// generation over everything would have to start over. The flag says that
+    /// it is the latter.
+    fn take_type_requests(
+        &mut self,
+        checkpoint: Option<&ReindexCheckpoint>,
+    ) -> (TypeRequests, bool) {
+        let requests = std::mem::take(&mut self.type_requests);
+        let Some(checkpoint) = checkpoint else {
+            return (requests, false);
+        };
+        let (named, others): (TypeRequests, TypeRequests) =
+            requests.into_iter().partition(|(manifest, _)| {
+                manifest
+                    .as_ref()
+                    .is_some_and(|id| checkpoint.names_manifest(id))
+            });
+        let alone = others.is_empty()
+            && self
+                .owed_manifests
+                .is_subset(&checkpoint.scope.manifest_ids);
+        let manifests = named.keys().flatten().cloned().collect();
+        let continues = !named.is_empty()
+            && checkpoint
+                .discard_reason(
+                    &manifests,
+                    &checkpoint.scope.fingerprint,
+                    merged_type_request(&named).since.floor(),
+                )
+                .is_none();
+        if continues && !alone {
+            self.type_requests = others;
+            return (named, true);
+        }
+        let mut requests = named;
+        requests.extend(others);
+        (requests, false)
     }
 }
 
@@ -1862,6 +2558,8 @@ struct AutomaticReindexCoordinator {
     limits: OnceLock<AutomaticReindexLimits>,
     tenants: AsyncMutex<HashMap<String, AutomaticTenantState>>,
     tenant_changed: tokio::sync::Notify,
+    /// Held while the planner statistics are refreshed.
+    statistics: AsyncMutex<()>,
     #[cfg(test)]
     terminal_barrier: AsyncMutex<Option<Arc<AutomaticTerminalBarrier>>>,
 }
@@ -2036,6 +2734,15 @@ pub struct ReindexOperation {
     /// off, a request that combines `updated_since` and `bulk_index_rebuild`
     /// is rejected, as [`ReindexRequest::validate`] always rejects it.
     bulk_index_rebuild_since: bool,
+    /// [`CHECKPOINT_SAVE_INTERVAL`] outside tests.
+    checkpoint_interval: Duration,
+    /// Identifies the build that extracts the index entries; part of the
+    /// checkpoint fingerprint (see [`Self::with_build_id`]).
+    build_id: String,
+    /// Where automatic rebuilds keep their checkpoint, set by
+    /// [`ReindexOnFinish::with_ledger`]. A `clearOnly` run discards the
+    /// tenant's through it.
+    checkpoints: OnceLock<Arc<dyn DeferredReindexLedger>>,
 }
 
 impl ReindexOperation {
@@ -2077,7 +2784,33 @@ impl ReindexOperation {
             estimate_total: false,
             time_scoped_parallel: false,
             bulk_index_rebuild_since: false,
+            checkpoint_interval: CHECKPOINT_SAVE_INTERVAL,
+            build_id: env!("CARGO_PKG_VERSION").to_string(),
+            checkpoints: OnceLock::new(),
         }
+    }
+
+    /// Names the build this server runs, by default the crate version. An
+    /// interrupted automatic rebuild is continued only by the same build,
+    /// because another one may extract other index entries (#4342). Pass the
+    /// commit too: unreleased builds share a version.
+    pub fn with_build_id(mut self, build_id: impl Into<String>) -> Self {
+        self.build_id = build_id.into();
+        self
+    }
+
+    /// See [`checkpoint_fingerprint`].
+    fn checkpoint_fingerprint(&self, tenant: &TenantContext) -> String {
+        let registry = self.registries.for_tenant(tenant.tenant_id().as_str());
+        let registry = registry.read();
+        checkpoint_fingerprint(&registry, self.writers.len(), &self.build_id)
+    }
+
+    /// Overrides how often a run stores its checkpoint; tests only.
+    #[cfg(test)]
+    pub(crate) fn with_checkpoint_interval(mut self, every: Duration) -> Self {
+        self.checkpoint_interval = every;
+        self
     }
 
     /// Opts into allowing `bulk_index_rebuild` on time-scoped (`updated_since`)
@@ -2230,6 +2963,21 @@ impl ReindexOperation {
         request: ReindexRequest,
         agent: Option<String>,
     ) -> Result<(String, oneshot::Receiver<()>), ReindexError> {
+        self.start_checkpointed(tenant, request, agent, None, true)
+            .await
+    }
+
+    /// [`Self::start_tracked`] for a run that stores its progress, and may
+    /// continue an earlier run's (#4342). Only automatic generations do, and
+    /// their driver refreshes the planner statistics itself.
+    async fn start_checkpointed(
+        &self,
+        tenant: TenantContext,
+        request: ReindexRequest,
+        agent: Option<String>,
+        checkpoint: Option<CheckpointPlan>,
+        refresh_statistics: bool,
+    ) -> Result<(String, oneshot::Receiver<()>), ReindexError> {
         let mut request = request;
         request.validate_with_bulk_index_rebuild_since(self.bulk_index_rebuild_since)?;
         if request.batch_bytes == 0 {
@@ -2306,6 +3054,8 @@ impl ReindexOperation {
         let prefetch = self.prefetch;
         let estimate_total = self.estimate_total;
         let time_scoped_parallel = self.time_scoped_parallel;
+        let checkpoint_interval = self.checkpoint_interval;
+        let checkpoints = self.checkpoints.get().cloned();
         let job_id_clone = job_id.clone();
         let audit_tenant = tenant.tenant_id().as_str().to_string();
         let (task_exit_tx, task_exit_rx) = oneshot::channel();
@@ -2330,6 +3080,10 @@ impl ReindexOperation {
                 prefetch,
                 estimate_total,
                 time_scoped_parallel,
+                checkpoint,
+                checkpoint_interval,
+                checkpoints,
+                refresh_statistics,
             ))
             .catch_unwind()
             .await;
@@ -2586,6 +3340,18 @@ impl GenerationScope {
         }
     }
 
+    /// The same types walked from `floor`: a generation that continues a
+    /// checkpoint keeps the walk its cursors belong to (#4342).
+    fn with_floor(self, floor: Option<DateTime<Utc>>) -> Self {
+        match self {
+            Self::Types { types, .. } => Self::Types {
+                types,
+                since: floor,
+            },
+            Self::Resources(resources) => Self::Resources(resources),
+        }
+    }
+
     /// The floor of a time-scoped type generation.
     fn since(&self) -> Option<DateTime<Utc>> {
         match self {
@@ -2756,9 +3522,9 @@ impl AutomaticReindexCoordinator {
                     tenant = %tenant_id,
                     submission = ?context.submission_id,
                     manifest = ?context.manifest_id,
-                    types = ?state.pending_types,
-                    since = ?state.since.floor(),
-                    resources = state.pending_resources.len(),
+                    types = ?merged_type_request(&state.type_requests).types,
+                    since = ?merged_type_request(&state.type_requests).since.floor(),
+                    resources = state.queued_resources(),
                     "merged deferred reindex work into the pending generation"
                 );
                 return;
@@ -2826,16 +3592,84 @@ impl AutomaticReindexCoordinator {
         tokio::spawn(self.run_tenant(op, tenant, tenant_id, limits, resident_permit));
     }
 
+    /// Refreshes the planner statistics after a tenant's work. Without `force`
+    /// not next to another refresh, which covers the same tables.
+    async fn refresh_statistics(&self, source: &dyn ReindexSource, force: bool) {
+        let _refreshing = if force {
+            self.statistics.lock().await
+        } else {
+            let Ok(free) = self.statistics.try_lock() else {
+                return;
+            };
+            free
+        };
+        source.refresh_planner_statistics(force).await;
+    }
+
+    /// Waits until fewer than [`MAX_QUEUED_RESOURCES`] named resources are
+    /// queued over all tenants.
+    async fn wait_for_room(&self) {
+        loop {
+            // Created before the count, so a generation that ends in between
+            // still wakes it.
+            let changed = self.tenant_changed.notified();
+            let queued: usize = self
+                .tenants
+                .lock()
+                .await
+                .values()
+                .map(AutomaticTenantState::queued_resources)
+                .sum();
+            if queued < MAX_QUEUED_RESOURCES {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     async fn run_tenant(
         self: Arc<Self>,
         op: Arc<ReindexOperation>,
         tenant: TenantContext,
         tenant_id: String,
         limits: AutomaticReindexLimits,
-        _resident_permit: tokio::sync::OwnedSemaphorePermit,
+        resident_permit: tokio::sync::OwnedSemaphorePermit,
     ) {
+        let mut resident_permit = Some(resident_permit);
+        let mut rebuilt_much = false;
         loop {
-            let (scope, first_attempt, generation, context, owed_manifests, options, ledger) = {
+            // Read before the requests are taken: it decides which of them the
+            // generation takes. `plan_checkpoint` has the last word.
+            let ledger = self
+                .tenants
+                .lock()
+                .await
+                .get(&tenant_id)
+                .filter(|state| !state.type_requests.is_empty())
+                .and_then(|state| state.ledger.clone());
+            let resumable = match ledger {
+                Some(ledger) => {
+                    let fingerprint = op.checkpoint_fingerprint(&tenant);
+                    load_checkpoint_with_retry(&ledger, &tenant)
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|checkpoint| checkpoint.scope.fingerprint == fingerprint)
+                }
+                None => None,
+            };
+            let (
+                mut scope,
+                requesters,
+                first_attempt,
+                generation,
+                context,
+                covered_manifests,
+                owed_manifests,
+                worked,
+                options,
+                ledger,
+            ) = {
                 let mut tenants = self.tenants.lock().await;
                 let Some(state) = tenants.get_mut(&tenant_id) else {
                     return;
@@ -2846,25 +3680,45 @@ impl AutomaticReindexCoordinator {
                 // queued resources may well predate its floor — so they stay
                 // queued for a resource generation of their own (#945 L3).
                 let mut first_attempt = false;
-                let scope = if !state.pending_types.is_empty() {
-                    let types = std::mem::take(&mut state.pending_types);
-                    let since = std::mem::take(&mut state.since).floor();
-                    if since.is_none() {
-                        state
-                            .pending_resources
-                            .retain(|resource| !types.contains(&resource.resource_type));
+                // Whose work this generation does, all of it or a part.
+                let mut worked: BTreeSet<String> = BTreeSet::new();
+                let mut requesters: BTreeSet<Option<String>> = BTreeSet::new();
+                let mut continues_first = false;
+                let scope = if !state.type_requests.is_empty() {
+                    let requests;
+                    (requests, continues_first) = state.take_type_requests(resumable.as_ref());
+                    let TypeRequest { types, since } = merged_type_request(&requests);
+                    let since = since.floor();
+                    requesters = requests.into_keys().collect();
+                    if continues_first {
+                        tracing::info!(
+                            tenant = %tenant_id,
+                            manifests = ?requesters.iter().flatten().collect::<Vec<_>>(),
+                            "continuing the interrupted search index rebuild first; the other pending manifests are rebuilt after it"
+                        );
+                    } else if since.is_none() {
+                        state.resource_requests.retain_mut(|request| {
+                            let queued = request.resources.len();
+                            request
+                                .resources
+                                .retain(|resource| !types.contains(&resource.resource_type));
+                            if request.resources.len() < queued {
+                                worked.extend(request.manifests.iter().cloned());
+                            }
+                            !request.resources.is_empty()
+                        });
                     }
+                    worked.extend(requesters.iter().flatten().cloned());
                     GenerationScope::Types {
                         types: types.into_iter().collect(),
                         since,
                     }
-                } else if !state.pending_resources.is_empty() {
-                    first_attempt = std::mem::take(&mut state.pending_resources_first_attempt);
-                    GenerationScope::Resources(
-                        std::mem::take(&mut state.pending_resources)
-                            .into_iter()
-                            .collect(),
-                    )
+                } else if let Some(request) =
+                    state.take_resource_requests(state.options.max_resources)
+                {
+                    first_attempt = request.first_attempt;
+                    worked = request.manifests;
+                    GenerationScope::Resources(request.resources.into_iter().collect())
                 } else {
                     tenants.remove(&tenant_id);
                     return;
@@ -2872,23 +3726,28 @@ impl AutomaticReindexCoordinator {
                 let generation = state.next_generation;
                 state.next_generation += 1;
                 state.waiting_for_generation = true;
+                let continued: BTreeSet<String> = requesters.iter().flatten().cloned().collect();
                 (
                     scope,
+                    requesters,
                     first_attempt,
                     generation,
                     state.context.clone(),
-                    // The generation covers every manifest merged into it, so
-                    // it takes all of their markers, as it takes their types.
-                    // While resources stay queued behind it (a time-scoped
-                    // generation leaves them, #945 L3), the markers stay too:
-                    // the manifests that queued them are not rebuilt until
-                    // the generation that drains the queue finishes, and a
-                    // restart in between must still resume them.
-                    if state.pending_resources.is_empty() {
-                        std::mem::take(&mut state.owed_manifests)
+                    // Every manifest merged so far was fully stored before
+                    // this generation starts, whether or not its marker is
+                    // this generation's to clear. One that continues a
+                    // checkpoint covers only the manifests it took.
+                    if continues_first {
+                        continued.clone()
                     } else {
-                        BTreeSet::new()
+                        state.owed_manifests.clone()
                     },
+                    // A manifest that stays queued in part (a time-scoped
+                    // generation leaves named resources, #945 L3) keeps its
+                    // marker until the generation that does the rest: a
+                    // restart in between must still resume it.
+                    state.take_finishing_manifests(),
+                    worked,
                     state.options,
                     state.ledger.clone(),
                 )
@@ -2912,8 +3771,32 @@ impl AutomaticReindexCoordinator {
                 state.waiting_for_generation = false;
             }
 
+            // A generation of whole types stores its progress and continues
+            // an interrupted one's (#4342). Named resources have no cursor, and
+            // a generation takes few enough of them to repeat it; one that owes
+            // no marker would never be resumed.
+            let checkpoint = match (&ledger, &scope) {
+                (Some(ledger), GenerationScope::Types { since, .. })
+                    if !covered_manifests.is_empty() =>
+                {
+                    let plan =
+                        plan_checkpoint(ledger, &op, &tenant, covered_manifests.clone(), *since)
+                            .await;
+                    if let Some(resume) = &plan.resume {
+                        scope = scope.with_floor(resume.scope.since);
+                    }
+                    Some(plan)
+                }
+                _ => None,
+            };
             let mut started = op
-                .start_tracked(tenant.clone(), scope.request(options), None)
+                .start_checkpointed(
+                    tenant.clone(),
+                    scope.request(options),
+                    None,
+                    checkpoint,
+                    false,
+                )
                 .await;
             // A source without a time index (S3) refuses a floor (#945 L3):
             // the generation then walks its types whole, as it did before
@@ -2930,8 +3813,21 @@ impl AutomaticReindexCoordinator {
                     capability = %capability,
                     "the reindex source cannot scope a rebuild by time; rebuilding the whole types"
                 );
+                let checkpoint = match &ledger {
+                    Some(ledger) if !covered_manifests.is_empty() => Some(
+                        plan_checkpoint(ledger, &op, &tenant, covered_manifests.clone(), None)
+                            .await,
+                    ),
+                    _ => None,
+                };
                 started = op
-                    .start_tracked(tenant.clone(), scope.unbounded().request(options), None)
+                    .start_checkpointed(
+                        tenant.clone(),
+                        scope.unbounded().request(options),
+                        None,
+                        checkpoint,
+                        false,
+                    )
                     .await;
             }
             let (job_id, outcome) = match started {
@@ -2966,7 +3862,7 @@ impl AutomaticReindexCoordinator {
             // `Some(n)`: this generation's retry was queued, covering `n`
             // resources, or every resource of its types when `None`.
             let mut retry: Option<Option<usize>> = None;
-            let continue_driver = {
+            let (continue_driver, resumed) = {
                 let mut tenants = self.tenants.lock().await;
                 let Some(state) = tenants.get_mut(&tenant_id) else {
                     return;
@@ -3003,7 +3899,7 @@ impl AutomaticReindexCoordinator {
                                     };
                                     if !retry_resources.is_empty() {
                                         retry = Some(Some(retry_resources.len()));
-                                        state.pending_resources.extend(retry_resources);
+                                        state.retry_resources(worked.clone(), retry_resources);
                                     }
                                 }
                                 state.consecutive_failures = 0;
@@ -3014,7 +3910,7 @@ impl AutomaticReindexCoordinator {
                             // — unless this generation already was the retry.
                             (GenerationScope::Types { .. }, RetryScope::Resources(resources)) => {
                                 if state.consecutive_failures == 0 {
-                                    state.pending_resources.extend(resources.iter().cloned());
+                                    state.retry_resources(worked.clone(), resources.clone());
                                     retry = Some(Some(resources.len()));
                                 }
                                 state.consecutive_failures = 0;
@@ -3029,8 +3925,16 @@ impl AutomaticReindexCoordinator {
                                     // The retry keeps this generation's floor
                                     // (#945 L3), merged with whatever a later
                                     // callback queued meanwhile.
-                                    state.since = state.since.merge(*since);
-                                    state.pending_types.extend(retry_types.iter().cloned());
+                                    // It is also owed to the manifests whose
+                                    // named resources this generation took.
+                                    let taken = worked.iter().cloned().map(Some);
+                                    for manifest in requesters.iter().cloned().chain(taken) {
+                                        state.request_types(
+                                            manifest,
+                                            retry_types.iter().cloned(),
+                                            *since,
+                                        );
+                                    }
                                     retry = Some(None);
                                 } else {
                                     // This generation exhausted its retry, but
@@ -3048,17 +3952,43 @@ impl AutomaticReindexCoordinator {
                 // it owed go with the retry and are cleared when that ends. A
                 // failure that is not retried leaves them set for a restart to
                 // resume, as does a cancellation.
+                // Then no later generation may clear them either, if the manifest
+                // had more work queued.
                 if retry.is_some() {
                     state.owed_manifests.extend(owed_manifests.iter().cloned());
+                } else if matches!(
+                    outcome,
+                    AutomaticGenerationOutcome::Failed { .. }
+                        | AutomaticGenerationOutcome::Cancelled
+                ) {
+                    state.owed_manifests.retain(|id| !worked.contains(id));
                 }
-                if state.pending_types.is_empty() && state.pending_resources.is_empty() {
-                    tenants.remove(&tenant_id);
-                    false
+                if state.type_requests.is_empty() && state.resource_requests.is_empty() {
+                    let state = tenants.remove(&tenant_id);
+                    (false, state.map(|state| state.resumed).unwrap_or_default())
                 } else {
-                    true
+                    (true, Vec::new())
                 }
             };
             self.tenant_changed.notify_waiters();
+
+            if let (GenerationScope::Types { since, .. }, Some(id)) = (&scope, &job_id) {
+                rebuilt_much |= op
+                    .jobs
+                    .read()
+                    .get(id)
+                    .is_some_and(|job| !rebuilds_little(*since, job.processed_resources));
+            }
+            // Once for all the generations, and before the last markers go, so a
+            // restart in between repeats it. Resumed work leaves the forced one
+            // to the last tenant that has any, whose markers then still say so.
+            if !continue_driver {
+                // Another tenant does not have to wait for it.
+                resident_permit.take();
+                let last_resumed = resumed.iter().filter(|all| all.finish_one()).count() > 0;
+                let force = last_resumed || (rebuilt_much && resumed.is_empty());
+                self.refresh_statistics(op.source.as_ref(), force).await;
+            }
 
             // The rebuild these manifests owed has run — cleanly, or with
             // resources the backend rejects on every attempt. Either way there
@@ -3072,8 +4002,17 @@ impl AutomaticReindexCoordinator {
                     | AutomaticGenerationOutcome::PermanentErrors { .. }
             ) && let Some(ledger) = &ledger
             {
+                // The checkpoint outlives the markers, never the reverse: if
+                // a marker's clear fails or is lost, the next start finds the
+                // rebuild done and only clears the marker (#4342).
+                let mut finished = BTreeSet::new();
                 for manifest_id in &owed_manifests {
-                    ledger.rebuild_finished(&tenant, manifest_id).await;
+                    if ledger.rebuild_finished(&tenant, manifest_id).await {
+                        finished.insert(manifest_id.clone());
+                    }
+                }
+                if !finished.is_empty() {
+                    retire_checkpoint(ledger, &tenant, &finished).await;
                 }
             }
 
@@ -4293,9 +5232,30 @@ struct RunShared {
     clear_existing: bool,
     /// Whether this run opted into estimated totals (`HFS_REINDEX_ESTIMATE_TOTAL=true`).
     total_is_estimated: bool,
+    /// Where the run's progress is kept so a restart can continue it (#4342);
+    /// `None` for every run but an automatic whole-type generation.
+    checkpoint: Option<CheckpointRecorder>,
+}
+
+/// One page stream of a type, ready to run.
+struct TypeStream {
+    source: Arc<dyn ReindexSource>,
+    /// Its position in the type's checkpoint.
+    stream: u32,
+    /// Where an earlier run left it; `None` starts from the beginning.
+    cursor: Option<String>,
 }
 
 impl RunShared {
+    /// Takes back progress that was counted for work the run repeats after all.
+    fn unseed_progress(&self, processed: u64, failed: u64) {
+        if let Some(progress) = self.jobs.write().get_mut(&self.job_id) {
+            progress.processed_resources = progress.processed_resources.saturating_sub(processed);
+            progress.errors_omitted = progress.errors_omitted.saturating_sub(failed);
+            progress.omitted_permanent = progress.omitted_permanent.saturating_sub(failed);
+        }
+    }
+
     fn cancelled(&self) -> bool {
         *self.cancel.borrow()
     }
@@ -4338,11 +5298,20 @@ impl RunShared {
 /// stream ran out of pages, or stopped early because a sibling failed.
 async fn run_page_stream(
     shared: Arc<RunShared>,
-    source: Arc<dyn ReindexSource>,
+    stream: TypeStream,
     resource_type: String,
 ) -> Result<(), RunExit> {
+    let TypeStream {
+        source,
+        stream,
+        mut cursor,
+    } = stream;
     let page_limit = shared.page_limit;
-    let mut cursor: Option<String> = None;
+    // Whether `cursor` is an earlier run's and the source has not taken it yet.
+    let mut resuming = cursor.is_some();
+    // Set by the first page that left a resource to retry: the stored progress
+    // stays before that page, or a restart would skip the resource (#4342).
+    let mut frozen = false;
     let mut prefetched: Option<PrefetchedPage> = None;
     loop {
         if shared.cancelled() {
@@ -4410,6 +5379,27 @@ async fn run_page_stream(
         .await;
         let page = match fetched {
             Ok(page) => page,
+            // A stored cursor the source rejects would fail every restart the
+            // same way, so the stream starts over instead.
+            Err(e) if resuming && !is_transient_error(&e) => {
+                tracing::warn!(
+                    tenant = %shared.tenant_label,
+                    job_id = %shared.job_id,
+                    resource_type = %resource_type,
+                    stream,
+                    reason = "the source rejected the stored cursor",
+                    error = %e,
+                    "search index rebuild checkpoint discarded; starting over"
+                );
+                if let Some(recorder) = &shared.checkpoint
+                    && let Some(old) = recorder.restart_stream(&resource_type, stream).await
+                {
+                    shared.unseed_progress(old.processed, old.failed);
+                }
+                resuming = false;
+                cursor = None;
+                continue;
+            }
             Err(e) => {
                 return Err(RunExit::Failed(format!(
                     "Failed to fetch resources: {}",
@@ -4417,6 +5407,7 @@ async fn run_page_stream(
                 )));
             }
         };
+        resuming = false;
         // Fetch the next page of THIS stream while this one is written, when
         // the manager's policy (`HFS_REINDEX_PREFETCH`) and the source both
         // allow it.
@@ -4498,6 +5489,22 @@ async fn run_page_stream(
                 writer: batch_outcome.writer,
             },
         );
+        frozen |= batch_outcome.last_error.is_some();
+        // The page is in the index, so the progress may move past it. This is
+        // the written page's cursor; the one being prefetched is ahead of it.
+        if let Some(recorder) = &shared.checkpoint
+            && !frozen
+        {
+            recorder
+                .advance(
+                    &resource_type,
+                    stream,
+                    page.next_cursor.as_deref(),
+                    (page.resources.len() + page.skipped.len()) as u64,
+                    page.skipped.len() as u64 + batch_outcome.failed,
+                )
+                .await;
+        }
         tracked?;
 
         // Check if there are more pages
@@ -4621,9 +5628,10 @@ async fn stream_sources(
     source: &Arc<dyn ReindexSource>,
     resource_type: &str,
     streams: usize,
-) -> Vec<Arc<dyn ReindexSource>> {
+) -> Vec<(Arc<dyn ReindexSource>, CheckpointWalk)> {
+    let one_stream = || vec![(source.clone(), CheckpointWalk::Whole)];
     if streams <= 1 {
-        return vec![source.clone()];
+        return one_stream();
     }
     let min_per_stream = u64::from(shared.page_limit.max(1)) * MIN_PAGES_PER_STREAM;
     match source
@@ -4631,7 +5639,12 @@ async fn stream_sources(
         .stream_partitions(&shared.tenant, resource_type, streams, min_per_stream)
         .await
     {
-        Ok(partitions) if partitions.len() >= 2 => return partitions,
+        Ok(partitions) if partitions.len() >= 2 => {
+            return partitions
+                .into_iter()
+                .map(|partition| (partition, CheckpointWalk::Opaque))
+                .collect();
+        }
         Ok(_) => {}
         Err(error) => {
             tracing::warn!(
@@ -4641,7 +5654,7 @@ async fn stream_sources(
                 error = %error,
                 "reindex could not partition the type across streams; rebuilding it on one stream"
             );
-            return vec![source.clone()];
+            return one_stream();
         }
     }
     let boundaries = match source
@@ -4657,17 +5670,21 @@ async fn stream_sources(
                 error = %error,
                 "reindex could not split the type into id ranges; rebuilding it on one stream"
             );
-            return vec![source.clone()];
+            return one_stream();
         }
     };
     let ranges = id_ranges_from_boundaries(boundaries, streams);
     if ranges.len() < 2 {
-        return vec![source.clone()];
+        return one_stream();
     }
     let mut sources = Vec::with_capacity(ranges.len());
     for range in ranges {
+        let walk = CheckpointWalk::IdRange {
+            start: range.start.clone(),
+            end: range.end.clone(),
+        };
         match source.clone().with_id_range(range) {
-            Ok(view) => sources.push(view),
+            Ok(view) => sources.push((view, walk)),
             Err(error) => {
                 tracing::warn!(
                     tenant = %shared.tenant_label,
@@ -4676,11 +5693,97 @@ async fn stream_sources(
                     error = %error,
                     "reindex source offered split points but no ranged view; rebuilding the type on one stream"
                 );
-                return vec![source.clone()];
+                return one_stream();
             }
         }
     }
     sources
+}
+
+/// The streams a type runs on: where an earlier run left them, or a fresh
+/// split ([`stream_sources`]).
+async fn plan_type_streams(
+    shared: &RunShared,
+    source: &Arc<dyn ReindexSource>,
+    resource_type: &str,
+    streams: usize,
+) -> Vec<TypeStream> {
+    if let Some(recorder) = &shared.checkpoint
+        && let Some(stored) = recorder.resumable_streams(resource_type).await
+    {
+        let processed: u64 = stored.iter().map(|s| s.processed).sum();
+        let failed: u64 = stored.iter().map(|s| s.failed).sum();
+        let resumed: StorageResult<Vec<TypeStream>> = stored
+            .into_iter()
+            .filter(|s| !s.done)
+            .map(|s| {
+                let source = match s.walk {
+                    CheckpointWalk::IdRange { start, end } => source
+                        .clone()
+                        .with_id_range(ReindexIdRange { start, end })?,
+                    CheckpointWalk::Whole | CheckpointWalk::Opaque => source.clone(),
+                };
+                Ok(TypeStream {
+                    source,
+                    stream: s.stream,
+                    cursor: s.cursor,
+                })
+            })
+            .collect();
+        match resumed {
+            Ok(resumed) => {
+                tracing::info!(
+                    tenant = %shared.tenant_label,
+                    job_id = %shared.job_id,
+                    resource_type,
+                    processed,
+                    permanent_failures = failed,
+                    streams = resumed.len(),
+                    done = false,
+                    "search index rebuild resuming from checkpoint"
+                );
+                return resumed;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    tenant = %shared.tenant_label,
+                    job_id = %shared.job_id,
+                    resource_type,
+                    reason = "the source cannot repeat the stored id ranges",
+                    error = %error,
+                    "search index rebuild checkpoint discarded; starting over"
+                );
+                shared.unseed_progress(processed, failed);
+            }
+        }
+    }
+    let sources = stream_sources(shared, source, resource_type, streams).await;
+    if let Some(recorder) = &shared.checkpoint {
+        // Before the first page.
+        let indexes = index_states(&shared.writers, &shared.tenant, resource_type)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(
+                    tenant = %shared.tenant_label,
+                    job_id = %shared.job_id,
+                    resource_type,
+                    error = %error,
+                    "could not identify the search index a rebuild writes to; a restart during this rebuild repeats this type"
+                );
+            })
+            .ok();
+        let walks = sources.iter().map(|(_, walk)| walk.clone());
+        recorder.restart_type(resource_type, indexes, walks).await;
+    }
+    sources
+        .into_iter()
+        .enumerate()
+        .map(|(stream, (source, _))| TypeStream {
+            source,
+            stream: stream as u32,
+            cursor: None,
+        })
+        .collect()
 }
 
 /// Whether every live resource of each of `types` was stored at or after
@@ -4726,7 +5829,7 @@ async fn window_covers_store(
     }
 }
 
-/// Rebuilds one type on its streams, each over one of `sources`. One stream
+/// Rebuilds one type on its `streams`, each over its own source. One stream
 /// runs on this task, exactly as a single-stream run always has; several run
 /// as spawned tasks, so a writer's blocking extraction (`block_in_place`) on
 /// one never stalls the others. The first stream to fail stops its siblings
@@ -4736,20 +5839,20 @@ async fn window_covers_store(
 async fn run_type_streams(
     shared: &Arc<RunShared>,
     resource_type: &str,
-    sources: Vec<Arc<dyn ReindexSource>>,
+    streams: Vec<TypeStream>,
 ) -> Result<(), RunExit> {
-    let mut sources = sources.into_iter();
-    let Some(first) = sources.next() else {
+    let mut streams = streams.into_iter();
+    let Some(first) = streams.next() else {
         return Ok(());
     };
-    let Some(second) = sources.next() else {
+    let Some(second) = streams.next() else {
         return run_page_stream(shared.clone(), first, resource_type.to_string()).await;
     };
     let mut set = tokio::task::JoinSet::new();
-    for source in [first, second].into_iter().chain(sources) {
+    for stream in [first, second].into_iter().chain(streams) {
         set.spawn(run_page_stream(
             shared.clone(),
-            source,
+            stream,
             resource_type.to_string(),
         ));
     }
@@ -4784,6 +5887,48 @@ async fn run_type_streams(
     outcome
 }
 
+/// Counts what an earlier run already rebuilt towards a resumed job (#4342),
+/// so its progress continues instead of going back to zero. Its permanent
+/// failures count too, though their details are gone: the job must not end as
+/// clean.
+fn seed_progress(
+    jobs: &ReindexJobs,
+    job_id: &str,
+    stored: &CheckpointProgress,
+    types: &[String],
+    type_totals: &HashMap<String, u64>,
+    total_is_estimated: bool,
+) {
+    let (mut processed, mut failed) = (0u64, 0u64);
+    for resource_type in types {
+        let total = type_totals.get(resource_type).copied().unwrap_or(0);
+        let recorded: u64 = stored.streams_of(resource_type).map(|s| s.processed).sum();
+        if stored.is_type_done(resource_type) {
+            processed += if total_is_estimated { recorded } else { total };
+        } else if stored.resumable_streams(resource_type).is_some() {
+            processed += if total_is_estimated {
+                recorded
+            } else {
+                recorded.min(total)
+            };
+        } else {
+            continue;
+        }
+        failed += stored
+            .streams_of(resource_type)
+            .map(|s| s.failed)
+            .sum::<u64>();
+    }
+    if let Some(progress) = jobs.write().get_mut(job_id) {
+        progress.processed_resources = processed;
+        if total_is_estimated {
+            progress.total_resources = progress.total_resources.max(processed);
+        }
+        progress.errors_omitted += failed;
+        progress.omitted_permanent += failed;
+    }
+}
+
 /// Drives a reindex job to completion in the background.
 ///
 /// Reads resources from `source` and rewrites the search entries for each one
@@ -4808,6 +5953,10 @@ async fn run_reindex(
     prefetch: bool,
     estimate_total: bool,
     time_scoped_parallel: bool,
+    checkpoint: Option<CheckpointPlan>,
+    checkpoint_interval: Duration,
+    checkpoints: Option<Arc<dyn DeferredReindexLedger>>,
+    refresh_statistics: bool,
 ) {
     let run_started = Instant::now();
     let perf_run = crate::perf::enabled().then(|| (Instant::now(), crate::perf::snapshot()));
@@ -4895,7 +6044,13 @@ async fn run_reindex(
             .resource_types
             .as_ref()
             .is_none_or(|types| !types.is_empty());
-    let dirty_snapshots: Vec<Vec<i64>> = if can_clear_dirty {
+    // A resumed run keeps the snapshot of the run it continues: a marker newer
+    // than that may stand for a write behind the cursor (#4342).
+    let resumed = checkpoint.as_ref().and_then(|plan| plan.resume.as_ref());
+    let capture_dirty_snapshots = async || {
+        if !can_clear_dirty {
+            return Vec::new();
+        }
         let coverage = match request.resource_types.as_deref() {
             Some(types) => ReindexCoverage::Types(types),
             None => ReindexCoverage::Tenant,
@@ -4909,24 +6064,32 @@ async fn run_reindex(
             );
         }
         snapshots
-    } else {
-        Vec::new()
+    };
+    let mut dirty_snapshots: Vec<Vec<i64>> = match resumed {
+        Some(resumed) => resumed.scope.dirty_snapshots.clone(),
+        None => capture_dirty_snapshots().await,
     };
 
     let resource_types = match (&named_resources, request.resource_types.clone()) {
         (Some(named), _) => named.keys().cloned().collect(),
         (None, Some(types)) => types,
-        (None, None) => match source.list_resource_types(&tenant).await {
-            Ok(types) => types,
-            Err(e) => {
-                mark_failed(
-                    &jobs,
-                    &job_id,
-                    format!("Failed to list resource types: {e}"),
-                );
-                return;
+        (None, None) => {
+            match retry_transient_read(source.list_resource_types(&tenant).await, || {
+                source.list_resource_types(&tenant)
+            })
+            .await
+            {
+                Ok(types) => types,
+                Err(e) => {
+                    mark_failed(
+                        &jobs,
+                        &job_id,
+                        format!("Failed to list resource types: {e}"),
+                    );
+                    return;
+                }
             }
-        },
+        }
     };
 
     // A clear-only run pages no type.
@@ -4958,6 +6121,12 @@ async fn run_reindex(
     // other populated tenant, unrequested type, or older live row keeps the
     // indexes live.
     let bulk_index_rebuild_active = request.bulk_index_rebuild
+        // Nothing left to page: dropping the indexes would only rebuild them.
+        && !resumed.is_some_and(|resumed| {
+            paged_types
+                .iter()
+                .all(|resource_type| resumed.progress.is_type_done(resource_type))
+        })
         && match request.updated_since {
             None => true,
             Some(since) => {
@@ -4970,7 +6139,7 @@ async fn run_reindex(
         tracing::info!(
             tenant = %tenant.tenant_id(),
             job_id = %job_id,
-            "bulk index rebuild skipped: updatedSince window does not cover all live rows across all types and tenants"
+            "bulk index rebuild skipped: updatedSince window does not cover all live rows across all types and tenants, or nothing is left to rebuild"
         );
     }
 
@@ -4981,7 +6150,7 @@ async fn run_reindex(
     // and the status shows the total growing as they land.
     let mut total_resources: u64 = 0;
     let mut type_totals: HashMap<String, u64> = HashMap::new();
-    // Whether the total is the source's estimate and not a count. An estimate
+    // Whether the total is the source's estimate, or unknown, and not a count. An estimate
     // gives way to what the run processed when the run completes (see the end
     // of this function).
     let mut total_is_estimated = false;
@@ -5024,8 +6193,20 @@ async fn run_reindex(
                             }
                         }
                     }
-                    let count = source.count_resources(&tenant, &resource_type).await;
-                    (resource_type, count.map(|count| (count, false)))
+                    match source.count_resources(&tenant, &resource_type).await {
+                        // Only the progress needs it.
+                        Err(e) if is_transient_error(&e) => {
+                            tracing::warn!(
+                                tenant = %tenant.tenant_id(),
+                                job_id = %job_id,
+                                resource_type = %resource_type,
+                                error = %e,
+                                "count_resources failed; continuing with unknown type total"
+                            );
+                            (resource_type, Ok((0, true)))
+                        }
+                        count => (resource_type, count.map(|count| (count, false))),
+                    }
                 }
             })
             .buffer_unordered(COUNT_CONCURRENCY);
@@ -5058,6 +6239,56 @@ async fn run_reindex(
             progress.total_resources = total_resources;
         }
     }
+
+    let checkpoint = match checkpoint {
+        Some(mut plan) => {
+            let resuming = plan.resume.is_some();
+            // Right before the first page, and before anything relies on the
+            // stored progress.
+            if let Err(e) = plan.take_over(&tenant, &job_id, &writers).await {
+                mark_failed(
+                    &jobs,
+                    &job_id,
+                    format!("Failed to continue from the rebuild checkpoint: {e}"),
+                );
+                return;
+            }
+            if resuming && plan.resume.is_none() {
+                dirty_snapshots = capture_dirty_snapshots().await;
+            }
+            if let Some(resumed) = &plan.resume {
+                seed_progress(
+                    &jobs,
+                    &job_id,
+                    &resumed.progress,
+                    paged_types,
+                    &type_totals,
+                    total_is_estimated,
+                );
+            }
+            let fresh_scope = |manifests, fingerprint| {
+                CheckpointScope::new(
+                    paged_types.iter().cloned(),
+                    request.updated_since,
+                    manifests,
+                    fingerprint,
+                    dirty_snapshots.clone(),
+                )
+            };
+            Some(
+                CheckpointRecorder::begin(
+                    plan,
+                    &tenant,
+                    &job_id,
+                    fresh_scope,
+                    checkpoint_interval,
+                    &writers,
+                )
+                .await,
+            )
+        }
+        None => None,
+    };
 
     let tenant_label = tenant.tenant_id().as_str().to_string();
     let mut stats = ReindexRunStats::new(
@@ -5093,8 +6324,18 @@ async fn run_reindex(
         } else {
             "the whole tenant".to_string()
         };
+        // Before the clear, so a stop in between is safe, and again after it,
+        // for a rebuild that began meanwhile and whose first pages went too.
+        let discard = async || match &checkpoints {
+            Some(ledger) => discard_checkpoint(ledger, &tenant).await,
+            None => Ok(()),
+        };
+        let mut discarded = discard().await;
         let mut cleared_writers: Vec<usize> = Vec::new();
         for (index, writer) in writers.iter().enumerate() {
+            if discarded.is_err() {
+                break;
+            }
             let cleared = writer
                 .clear_search_index_for_types(
                     &tenant,
@@ -5120,6 +6361,20 @@ async fn run_reindex(
                     return;
                 }
             }
+        }
+        if discarded.is_ok() {
+            discarded = discard().await;
+        }
+        if let Err(e) = discarded {
+            let message = format!(
+                "Could not discard the checkpoint of an interrupted search index rebuild while \
+                 clearing {scope}: {e}; writers already cleared: {cleared_writers:?} of {}",
+                writers.len()
+            );
+            tracing::error!(job_id = %job_id, tenant = %tenant_label, "{message}");
+            log_job_end(&stats, &jobs, &tenant_label, &job_id, OUTCOME_FAILED);
+            mark_failed(&jobs, &job_id, message);
+            return;
         }
     }
 
@@ -5231,6 +6486,7 @@ async fn run_reindex(
             metadata,
             clear_existing: request.clear_existing && !request.clear_only,
             total_is_estimated,
+            checkpoint,
         });
         let outcome: Result<(), RunExit> = async {
             // Process each resource type
@@ -5253,6 +6509,24 @@ async fn run_reindex(
                     .copied()
                     .unwrap_or(0);
 
+                // An earlier run finished this type (#4342).
+                if let Some(recorder) = &shared.checkpoint
+                    && recorder.is_type_done(resource_type).await
+                {
+                    tracing::info!(
+                        tenant = %tenant_label,
+                        job_id = %job_id,
+                        resource_type = %resource_type,
+                        processed = type_total,
+                        done = true,
+                        "search index rebuild resuming from checkpoint"
+                    );
+                    let mut stats = shared.stats.lock();
+                    stats.start_type(resource_type, type_total, Instant::now());
+                    stats.finish_type(OUTCOME_COMPLETED, Instant::now());
+                    continue;
+                }
+
                 if let Some(ids) = named_resources
                     .as_ref()
                     .and_then(|named| named.get(resource_type))
@@ -5267,14 +6541,15 @@ async fn run_reindex(
                 } else {
                     // The split is read before the type's clock starts, so its
                     // cost shows in `elapsed_ms`, not in the type's own phases.
-                    let sources = stream_sources(&shared, &source, resource_type, streams).await;
+                    let type_streams =
+                        plan_type_streams(&shared, &source, resource_type, streams).await;
                     let started =
                         shared
                             .stats
                             .lock()
                             .start_type(resource_type, type_total, Instant::now());
-                    log_type_started(&tenant_label, &job_id, &started, sources.len());
-                    run_type_streams(&shared, resource_type, sources).await?;
+                    log_type_started(&tenant_label, &job_id, &started, type_streams.len());
+                    run_type_streams(&shared, resource_type, type_streams).await?;
                 }
                 if let Some(summary) = shared
                     .stats
@@ -5364,6 +6639,24 @@ async fn run_reindex(
                 format!("Failed to leave bulk index rebuild: {e}"),
             );
             return;
+        }
+    } else if request.bulk_index_rebuild && outcome.is_ok() {
+        for writer in &writers {
+            if let Err(e) = writer.restore_bulk_indexes().await {
+                log_job_end(
+                    &shared.stats.lock(),
+                    &jobs,
+                    &tenant_label,
+                    &job_id,
+                    OUTCOME_FAILED,
+                );
+                mark_failed(
+                    &jobs,
+                    &job_id,
+                    format!("Failed to build the indexes an earlier rebuild dropped: {e}"),
+                );
+                return;
+            }
         }
     }
 
@@ -5471,6 +6764,15 @@ async fn run_reindex(
         OUTCOME_COMPLETED,
     );
 
+    if refresh_statistics && !request.clear_only && named_resources.is_none() {
+        let processed = jobs
+            .read()
+            .get(&job_id)
+            .map_or(0, |progress| progress.processed_resources);
+        let force = !rebuilds_little(request.updated_since, processed);
+        source.refresh_planner_statistics(force).await;
+    }
+
     // Tell the writers what was rebuilt in full before the job reads
     // `Completed`, so a client that sees it complete sees what they record.
     let clean = jobs
@@ -5487,7 +6789,13 @@ async fn run_reindex(
             writer.reindex_run_completed(&tenant, coverage).await;
         }
     }
-    if clean && can_clear_dirty {
+    // A checkpointed run may cover fewer types than the snapshot, or follow a
+    // run that left failures behind.
+    let covers_dirty = match &shared.checkpoint {
+        Some(recorder) => recorder.covers_dirty_snapshot().await,
+        None => true,
+    };
+    if clean && can_clear_dirty && covers_dirty {
         for (writer, ids) in writers.iter().zip(&dirty_snapshots) {
             if !ids.is_empty() {
                 writer.clear_dirty_index_snapshot(&tenant, ids).await;
@@ -5571,6 +6879,9 @@ impl ReindexOnFinish {
     /// Records rebuild completion in `ledger`, so an outstanding rebuild is
     /// discoverable — and resumable — after a restart (#1125).
     pub fn with_ledger(mut self, ledger: Arc<dyn DeferredReindexLedger>) -> Self {
+        // One operation serves one job store, so a second hook over it brings
+        // the same ledger.
+        let _ = self.op.checkpoints.set(ledger.clone());
         self.ledger = Some(ledger);
         self
     }
@@ -5602,6 +6913,13 @@ impl ReindexOnFinish {
     /// (`HFS_REINDEX_STREAMS`; `0` = auto, see [`ReindexRequest::streams`]).
     pub fn with_streams(mut self, streams: u32) -> Self {
         self.options.streams = streams;
+        self
+    }
+
+    /// Caps the resources one generation takes from the manifests that named
+    /// theirs, in whole manifests: what a restart repeats at most (#4342).
+    pub fn with_max_resources(mut self, max_resources: usize) -> Self {
+        self.options.max_resources = max_resources;
         self
     }
 
@@ -5675,6 +6993,10 @@ impl crate::core::DeferredReindexHook for ReindexOnFinish {
         context: DeferredReindexContext,
     ) {
         self.enqueue(tenant, Vec::new(), resources, context).await;
+    }
+
+    async fn wait_for_room(&self) {
+        self.op.automatic.wait_for_room().await;
     }
 }
 
@@ -5907,9 +7229,11 @@ mod tests {
                 .unwrap_or(CountBehavior::Clean)
             {
                 CountBehavior::Clean => Ok(1),
-                CountBehavior::Fail => Err(crate::error::BackendError::Unavailable {
+                // Permanent: a transient one does not fail the run.
+                CountBehavior::Fail => Err(crate::error::BackendError::Internal {
                     backend_name: "controlled".into(),
                     message: "injected count failure".into(),
+                    source: None,
                 }
                 .into()),
                 CountBehavior::Panic => panic!("injected count panic"),
@@ -7240,7 +8564,13 @@ mod tests {
         op.automatic.tenants.lock().await.insert(
             "reinserted".to_string(),
             AutomaticTenantState {
-                pending_types: BTreeSet::from(["Observation".to_string()]),
+                type_requests: BTreeMap::from([(
+                    None,
+                    TypeRequest {
+                        types: BTreeSet::from(["Observation".to_string()]),
+                        ..Default::default()
+                    },
+                )]),
                 ..Default::default()
             },
         );
@@ -7344,10 +8674,11 @@ mod tests {
 
     #[async_trait]
     impl DeferredReindexLedger for RecordingLedger {
-        async fn rebuild_finished(&self, tenant: &TenantContext, manifest_id: &str) {
+        async fn rebuild_finished(&self, tenant: &TenantContext, manifest_id: &str) -> bool {
             self.cleared
                 .lock()
                 .push((tenant.tenant_id().to_string(), manifest_id.to_string()));
+            true
         }
     }
 
@@ -7356,6 +8687,7 @@ mod tests {
             submission_id: Some("submission-1213".to_string()),
             manifest_id: Some(manifest_id.to_string()),
             ingested_since: None,
+            resumed: None,
         }
     }
 
@@ -12727,17 +14059,70 @@ mod tests {
             [ResourceRef::new("Patient", "x")].into(),
             &since_context("m-2", None),
         );
-        assert_eq!(state.since.floor(), Some(at(20)));
+        assert_eq!(
+            merged_type_request(&state.type_requests).since.floor(),
+            Some(at(20))
+        );
         state.merge_request(
             patient.clone(),
             BTreeSet::new(),
             &since_context("m-3", Some(at(5))),
         );
-        assert_eq!(state.since.floor(), Some(at(5)));
+        assert_eq!(
+            merged_type_request(&state.type_requests).since.floor(),
+            Some(at(5))
+        );
         assert_eq!(state.owed_manifests.len(), 3);
         state.merge_request(patient, BTreeSet::new(), &since_context("m-4", None));
-        assert_eq!(state.since, PendingSince::Unbounded);
-        assert_eq!(state.pending_resources.len(), 1);
+        assert_eq!(
+            merged_type_request(&state.type_requests).since,
+            PendingSince::Unbounded
+        );
+        assert_eq!(state.queued_resources(), 1);
+    }
+
+    /// #4342: a generation takes whole manifests up to the cap, and the markers
+    /// of exactly those that have nothing else queued.
+    #[test]
+    fn a_resource_generation_takes_whole_manifests_and_their_markers() {
+        let ids = |manifest: &str, count: usize| -> BTreeSet<ResourceRef> {
+            (0..count)
+                .map(|i| ResourceRef::new("Patient", format!("{manifest}-{i}")))
+                .collect()
+        };
+        let named =
+            |ids: &[&str]| -> BTreeSet<String> { ids.iter().map(|i| i.to_string()).collect() };
+        let mut state = AutomaticTenantState::default();
+        for (manifest, count) in [("a", 3), ("b", 3), ("c", 9), ("d", 1)] {
+            let context = since_context(manifest, None);
+            state.merge_request(BTreeSet::new(), ids(manifest, count), &context);
+        }
+        // `d` also owes a whole type.
+        state.request_types(Some("d".to_string()), ["Patient".to_string()], None);
+
+        for (manifests, resources, finishing) in [
+            (&["a", "b"][..], 6, &["a", "b"][..]),
+            // More than the cap on its own.
+            (&["c"], 9, &["c"]),
+            (&["d"], 1, &[]),
+        ] {
+            let taken = state.take_resource_requests(7).unwrap();
+            assert_eq!(taken.manifests, named(manifests));
+            assert_eq!(taken.resources.len(), resources);
+            assert_eq!(state.take_finishing_manifests(), named(finishing));
+        }
+        assert!(state.take_resource_requests(7).is_none());
+        state.type_requests.clear();
+        assert_eq!(state.take_finishing_manifests(), named(&["d"]));
+
+        // A retry goes first, alone, and holds its manifests' markers.
+        let context = since_context("e", None);
+        state.merge_request(BTreeSet::new(), ids("e", 1), &context);
+        state.retry_resources(named(&["a"]), vec![ResourceRef::new("Patient", "a-0")]);
+        state.owed_manifests.insert("a".to_string());
+        assert!(!state.take_resource_requests(7).unwrap().first_attempt);
+        assert_eq!(state.take_finishing_manifests(), named(&["a"]));
+        assert!(state.take_resource_requests(7).unwrap().first_attempt);
     }
 
     #[test]
@@ -12747,7 +14132,7 @@ mod tests {
             bulk_index_rebuild: true,
             bulk_index_rebuild_since: false,
             batch_bytes: 1 << 20,
-            streams: 0,
+            ..AutomaticRunOptions::default()
         };
         let opt_in_options = AutomaticRunOptions {
             bulk_index_rebuild_since: true,
@@ -13163,7 +14548,7 @@ mod tests {
     /// A time-scoped generation leaves queued resources for a resource
     /// generation of their own, so it must not clear the markers of the
     /// manifests that queued them: a restart between the two would forget
-    /// that their resources still owe a rebuild.
+    /// that their resources still owe a rebuild. Its own manifest is done.
     #[tokio::test]
     async fn markers_stay_while_resources_are_queued_behind_a_time_scoped_generation() {
         let (backend, mut events) = ControlledBackend::new(Vec::new(), 0);
@@ -13203,10 +14588,58 @@ mod tests {
         // Generation 2 fetches the queued resource by id; generation 1 has
         // finished and cleared what it owned by now.
         await_controlled_retry_write(&mut events, "ledger-since", "Patient").await;
-        assert_eq!(ledger.cleared(), vec!["m-1"]);
+        assert_eq!(ledger.cleared(), vec!["m-1", "m-3"]);
         backend.write_gate.add_permits(1);
         await_automatic_idle(&op).await;
         assert_eq!(ledger.await_cleared(3).await, vec!["m-1", "m-2", "m-3"]);
+    }
+
+    /// A whole-type generation takes over the queued resources of its types, so
+    /// when it and its retry fail, the manifest that named them still owes them,
+    /// even if its other resources are rebuilt later.
+    #[tokio::test]
+    async fn a_failed_type_generation_keeps_the_markers_of_the_resources_it_took() {
+        let (backend, mut events) = ControlledBackend::new(
+            vec![
+                CountBehavior::Clean,
+                CountBehavior::Fail,
+                CountBehavior::Fail,
+            ],
+            0,
+        );
+        let op = controlled_operation(backend.clone());
+        let ledger = Arc::new(RecordingLedger::default());
+        let hook = ReindexOnFinish::new(op.clone()).with_ledger(ledger.clone());
+        let tenant = named_tenant("ledger-taken");
+
+        hook.reindex_types_with_context(
+            &tenant,
+            vec!["Condition".to_string()],
+            manifest_context("m-1"),
+        )
+        .await;
+        await_controlled_write(&mut events, "ledger-taken", "Condition").await;
+        hook.reindex_resources_with_context(
+            &tenant,
+            vec![
+                ResourceRef::new("Patient", "controlled-1"),
+                ResourceRef::new("Observation", "controlled-1"),
+            ],
+            manifest_context("m-2"),
+        )
+        .await;
+        hook.reindex_types_with_context(
+            &tenant,
+            vec!["Patient".to_string()],
+            manifest_context("m-3"),
+        )
+        .await;
+
+        // The Patient generation and its retry fail; Observation is written.
+        backend.write_gate.add_permits(2);
+        await_automatic_idle(&op).await;
+        assert_eq!(op.list_jobs().len(), 4);
+        assert_eq!(ledger.await_cleared(1).await, vec!["m-1"]);
     }
 
     /// A source that records how often it is asked to count a type and how
@@ -13223,6 +14656,9 @@ mod tests {
         /// When `true`, `estimate_resources` returns an error (e.g. a
         /// statement timeout on the planner probe).
         fail_estimate: bool,
+        /// How many more listings of the types and counts fail, transiently.
+        failing_lists: Arc<std::sync::atomic::AtomicUsize>,
+        failing_counts: Arc<std::sync::atomic::AtomicUsize>,
         /// How many page fetches succeed before every later one fails.
         fail_after_pages: Option<usize>,
         pages_served: Arc<std::sync::atomic::AtomicUsize>,
@@ -13258,8 +14694,26 @@ mod tests {
                 estimate_calls: Arc::default(),
                 estimate,
                 fail_estimate,
+                failing_lists: Arc::default(),
+                failing_counts: Arc::default(),
                 fail_after_pages,
                 pages_served: Arc::default(),
+            })
+        }
+
+        // `fetch_update`'s replacement, `try_update`, is newer than our MSRV.
+        #[allow(deprecated)]
+        fn fail_transiently(left: &std::sync::atomic::AtomicUsize) -> StorageResult<()> {
+            left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .map_or(Ok(()), |_| {
+                Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::Unavailable {
+                        backend_name: "test".to_string(),
+                        message: "no primary".to_string(),
+                    },
+                ))
             })
         }
 
@@ -13275,6 +14729,7 @@ mod tests {
     #[async_trait]
     impl ReindexSource for CountingSource {
         async fn list_resource_types(&self, tenant: &TenantContext) -> StorageResult<Vec<String>> {
+            Self::fail_transiently(&self.failing_lists)?;
             self.inner.list_resource_types(tenant).await
         }
 
@@ -13284,6 +14739,7 @@ mod tests {
             resource_type: &str,
         ) -> StorageResult<u64> {
             self.count_calls.fetch_add(1, Ordering::SeqCst);
+            Self::fail_transiently(&self.failing_counts)?;
             self.inner.count_resources(tenant, resource_type).await
         }
 
@@ -13340,6 +14796,8 @@ mod tests {
                 estimate_calls: self.estimate_calls.clone(),
                 estimate: self.estimate,
                 fail_estimate: self.fail_estimate,
+                failing_lists: self.failing_lists.clone(),
+                failing_counts: self.failing_counts.clone(),
                 fail_after_pages: self.fail_after_pages,
                 pages_served: self.pages_served.clone(),
             }))
@@ -13529,6 +14987,23 @@ mod tests {
         assert_eq!(done.processed_resources, 3);
         assert_eq!(source.estimate_calls(), 1);
         assert_eq!(source.count_calls(), 1);
+    }
+
+    /// A store without a primary for a moment must not end the run before its
+    /// first page (#4342).
+    #[tokio::test]
+    async fn a_run_survives_transient_errors_before_its_first_page() {
+        let source = CountingSource::with_estimate(None);
+        source.failing_lists.store(1, Ordering::SeqCst);
+        source.failing_counts.store(usize::MAX, Ordering::SeqCst);
+        let op = estimated_operation(source.clone(), Arc::new(RecordingTarget::default()));
+        let job = op
+            .start(named_tenant("no-primary"), ReindexRequest::all(), None)
+            .await
+            .unwrap();
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!((done.processed_resources, done.total_resources), (10, 10));
     }
 
     #[tokio::test]
@@ -14081,6 +15556,1244 @@ mod tests {
         })
         .await
         .expect("reindex jobs did not finish");
+    }
+
+    // ------------------------------------------------------------------
+    // Checkpoints: an interrupted automatic rebuild continues (#4342)
+    // ------------------------------------------------------------------
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum LedgerEvent {
+        Begin,
+        /// Types done at the time of the save.
+        Save(Vec<String>),
+        Finished(String),
+        Clear,
+    }
+
+    /// A ledger that keeps one checkpoint per tenant, like a real store. It is
+    /// shared by the "servers" of a restart test.
+    #[derive(Default)]
+    struct CheckpointLedger {
+        stored: parking_lot::Mutex<HashMap<String, ReindexCheckpoint>>,
+        events: parking_lot::Mutex<Vec<LedgerEvent>>,
+        /// Every progress saved, in order.
+        saves: parking_lot::Mutex<Vec<CheckpointProgress>>,
+        /// Another server takes the checkpoint over right after the first save.
+        steal: AtomicBool,
+        /// Clearing a marker fails.
+        keep_markers: AtomicBool,
+        /// How many more reads of the checkpoint fail.
+        failing_loads: std::sync::atomic::AtomicUsize,
+    }
+
+    const CP_TENANT: &str = "checkpointed";
+
+    impl CheckpointLedger {
+        fn stored(&self) -> Option<ReindexCheckpoint> {
+            self.stored.lock().get(CP_TENANT).cloned()
+        }
+
+        fn events(&self) -> Vec<LedgerEvent> {
+            self.events.lock().clone()
+        }
+
+        fn put(&self, checkpoint: ReindexCheckpoint) {
+            self.stored.lock().insert(CP_TENANT.to_string(), checkpoint);
+        }
+
+        async fn await_that(&self, what: &str, holds: impl Fn(&Self) -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !holds(self) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}: {:?}", self.events()));
+        }
+
+        async fn await_finished(&self, manifest: &str) {
+            let event = LedgerEvent::Finished(manifest.to_string());
+            self.await_that("marker never cleared", |l| l.events().contains(&event))
+                .await;
+        }
+
+        async fn await_gone(&self) {
+            self.await_that("checkpoint never removed", |l| {
+                l.stored().is_none() && l.events().contains(&LedgerEvent::Clear)
+            })
+            .await;
+        }
+    }
+
+    #[async_trait]
+    impl DeferredReindexLedger for CheckpointLedger {
+        async fn rebuild_finished(&self, _: &TenantContext, manifest_id: &str) -> bool {
+            self.events
+                .lock()
+                .push(LedgerEvent::Finished(manifest_id.to_string()));
+            !self.keep_markers.load(Ordering::SeqCst)
+        }
+
+        async fn load_checkpoint(
+            &self,
+            tenant: &TenantContext,
+        ) -> StorageResult<Option<ReindexCheckpoint>> {
+            #[allow(deprecated)]
+            let failing =
+                self.failing_loads
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    });
+            if failing.is_ok() {
+                return Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::ConnectionFailed {
+                        backend_name: "test".to_string(),
+                        message: "the database system is starting up".to_string(),
+                    },
+                ));
+            }
+            Ok(self.stored.lock().get(tenant.tenant_id().as_str()).cloned())
+        }
+
+        async fn begin_checkpoint(
+            &self,
+            tenant: &TenantContext,
+            checkpoint: &ReindexCheckpoint,
+            continues: Option<&str>,
+        ) -> StorageResult<bool> {
+            let mut stored = self.stored.lock();
+            let owner = stored
+                .get(tenant.tenant_id().as_str())
+                .map(|c| &c.run_id[..]);
+            if continues.is_some() && continues != owner {
+                return Ok(false);
+            }
+            self.events.lock().push(LedgerEvent::Begin);
+            stored.insert(tenant.tenant_id().to_string(), checkpoint.clone());
+            Ok(true)
+        }
+
+        async fn save_checkpoint(
+            &self,
+            tenant: &TenantContext,
+            run_id: &str,
+            progress: &CheckpointProgress,
+        ) -> StorageResult<bool> {
+            let mut stored = self.stored.lock();
+            let Some(row) = stored
+                .get_mut(tenant.tenant_id().as_str())
+                .filter(|row| row.run_id == run_id)
+            else {
+                return Ok(false);
+            };
+            row.progress = progress.clone();
+            let types: BTreeSet<_> = progress
+                .streams
+                .iter()
+                .map(|s| s.resource_type.clone())
+                .filter(|t| progress.is_type_done(t))
+                .collect();
+            self.events
+                .lock()
+                .push(LedgerEvent::Save(types.into_iter().collect()));
+            self.saves.lock().push(progress.clone());
+            if self.steal.load(Ordering::SeqCst) {
+                row.run_id = "another-server".to_string();
+            }
+            Ok(true)
+        }
+
+        async fn clear_checkpoint(
+            &self,
+            tenant: &TenantContext,
+            run_id: &str,
+        ) -> StorageResult<()> {
+            let mut stored = self.stored.lock();
+            if stored
+                .get(tenant.tenant_id().as_str())
+                .is_some_and(|row| row.run_id == run_id)
+            {
+                stored.remove(tenant.tenant_id().as_str());
+                self.events.lock().push(LedgerEvent::Clear);
+            }
+            Ok(())
+        }
+    }
+
+    type Fetches = Arc<parking_lot::Mutex<Vec<(String, Option<String>)>>>;
+
+    /// `p0..` of any type, `p{i}` stored at minute `i`, that can be scoped by
+    /// time and by id. Cursors are positions in the view. Logs every fetch.
+    #[derive(Clone)]
+    struct LoggedSource {
+        ids: Vec<String>,
+        fetches: Fetches,
+        prefetch: bool,
+        /// Refuse any cursor, as a source of another format would.
+        reject_cursors: bool,
+        /// Split points; asking for them without any set is a test failure.
+        boundaries: Option<Vec<String>>,
+    }
+
+    impl LoggedSource {
+        fn new(n: usize) -> Self {
+            Self {
+                ids: (0..n).map(|i| format!("p{i}")).collect(),
+                fetches: Fetches::default(),
+                prefetch: false,
+                reject_cursors: false,
+                boundaries: None,
+            }
+        }
+
+        fn fetched(&self) -> Vec<(String, Option<String>)> {
+            self.fetches.lock().clone()
+        }
+
+        fn view(&self, keep: impl Fn(usize, &str) -> bool) -> Arc<dyn ReindexSource> {
+            let ids = self
+                .ids
+                .iter()
+                .enumerate()
+                .filter(|(i, id)| keep(*i, id))
+                .map(|(_, id)| id.clone())
+                .collect();
+            Arc::new(Self {
+                ids,
+                ..self.clone()
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ReindexSource for LoggedSource {
+        async fn list_resource_types(&self, _: &TenantContext) -> StorageResult<Vec<String>> {
+            Ok(vec!["Patient".to_string()])
+        }
+
+        async fn count_resources(&self, _: &TenantContext, _: &str) -> StorageResult<u64> {
+            Ok(self.ids.len() as u64)
+        }
+
+        fn may_prefetch_page(&self, _: &str) -> bool {
+            self.prefetch
+        }
+
+        async fn fetch_resources_page(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> StorageResult<ResourcePage> {
+            self.fetches
+                .lock()
+                .push((resource_type.to_string(), cursor.map(str::to_string)));
+            if self.reject_cursors && cursor.is_some_and(|c| c.starts_with("old")) {
+                return Err(crate::error::StorageError::Search(
+                    crate::error::SearchError::InvalidCursor {
+                        cursor: cursor.unwrap_or_default().to_string(),
+                    },
+                ));
+            }
+            let start: usize = cursor.map_or(0, |c| c.parse().unwrap());
+            let end = (start + limit as usize).min(self.ids.len());
+            Ok(ResourcePage {
+                resources: self.ids[start..end]
+                    .iter()
+                    .map(|id| {
+                        StoredResource::new(
+                            resource_type,
+                            id,
+                            tenant.tenant_id().clone(),
+                            serde_json::json!({"resourceType": resource_type, "id": id}),
+                            helios_fhir::FhirVersion::default(),
+                        )
+                    })
+                    .collect(),
+                next_cursor: (end < self.ids.len()).then(|| end.to_string()),
+                skipped: Vec::new(),
+            })
+        }
+
+        async fn fetch_resources_by_ids(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+            ids: &[String],
+        ) -> StorageResult<Vec<StoredResource>> {
+            Ok(ids
+                .iter()
+                .map(|id| {
+                    StoredResource::new(
+                        resource_type,
+                        id,
+                        tenant.tenant_id().clone(),
+                        serde_json::json!({"resourceType": resource_type, "id": id}),
+                        helios_fhir::FhirVersion::default(),
+                    )
+                })
+                .collect())
+        }
+
+        fn with_updated_since(
+            self: Arc<Self>,
+            since: DateTime<Utc>,
+        ) -> StorageResult<Arc<dyn ReindexSource>> {
+            Ok(self.view(|minute, _| at(minute as u32) >= since))
+        }
+
+        async fn id_range_boundaries(
+            &self,
+            _: &TenantContext,
+            _: &str,
+            _: usize,
+            _: u64,
+        ) -> StorageResult<Vec<String>> {
+            Ok(self
+                .boundaries
+                .clone()
+                .expect("a resumed type must not be split again"))
+        }
+
+        fn with_id_range(
+            self: Arc<Self>,
+            range: ReindexIdRange,
+        ) -> StorageResult<Arc<dyn ReindexSource>> {
+            Ok(self.view(|_, id| range.contains(id)))
+        }
+    }
+
+    /// Records what it writes, holds every page until it gets a permit, and
+    /// has dirty markers.
+    struct CheckpointTarget {
+        inner: RecordingTarget,
+        permits: Semaphore,
+        streams: usize,
+        dirty: Vec<i64>,
+        cleared_dirty: parking_lot::Mutex<Vec<i64>>,
+        bulk_begun: std::sync::atomic::AtomicUsize,
+        bulk_restored: std::sync::atomic::AtomicUsize,
+        /// What it says about its index; `Err` when it cannot be asked.
+        index: parking_lot::Mutex<Result<Option<IndexState>, ()>>,
+    }
+
+    impl CheckpointTarget {
+        fn new(permits: usize) -> Self {
+            Self {
+                inner: RecordingTarget::default(),
+                permits: Semaphore::new(permits),
+                streams: 1,
+                dirty: vec![100],
+                cleared_dirty: parking_lot::Mutex::default(),
+                bulk_begun: std::sync::atomic::AtomicUsize::new(0),
+                bulk_restored: std::sync::atomic::AtomicUsize::new(0),
+                index: parking_lot::Mutex::new(Ok(None)),
+            }
+        }
+
+        fn written(&self) -> Vec<String> {
+            self.inner.written.lock().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ReindexTarget for CheckpointTarget {
+        fn max_streams(&self) -> usize {
+            self.streams
+        }
+
+        fn wants_page_yield(&self) -> bool {
+            false
+        }
+
+        async fn delete_search_entries(
+            &self,
+            _: &TenantContext,
+            _: &str,
+            _: &str,
+        ) -> StorageResult<u64> {
+            Ok(0)
+        }
+
+        async fn write_search_entries(
+            &self,
+            tenant: &TenantContext,
+            resource: &StoredResource,
+        ) -> StorageResult<usize> {
+            self.inner.write_search_entries(tenant, resource).await
+        }
+
+        async fn write_search_entries_page(
+            &self,
+            tenant: &TenantContext,
+            resources: &[StoredResource],
+        ) -> Vec<StorageResult<usize>> {
+            self.permits.acquire().await.expect("open gate").forget();
+            let mut outcomes = Vec::new();
+            for resource in resources {
+                outcomes.push(self.write_search_entries(tenant, resource).await);
+            }
+            outcomes
+        }
+
+        async fn clear_search_index(&self, _: &TenantContext) -> StorageResult<u64> {
+            Ok(0)
+        }
+
+        async fn clear_search_index_for_types(
+            &self,
+            _: &TenantContext,
+            _: Option<&[String]>,
+        ) -> StorageResult<u64> {
+            Ok(0)
+        }
+
+        async fn index_state(
+            &self,
+            _: &TenantContext,
+            _: &str,
+        ) -> StorageResult<Option<IndexState>> {
+            self.index.lock().clone().map_err(|()| {
+                crate::error::StorageError::Backend(crate::error::BackendError::Unavailable {
+                    backend_name: "index".to_string(),
+                    message: "down".to_string(),
+                })
+            })
+        }
+
+        async fn begin_bulk_index_rebuild(&self) -> StorageResult<()> {
+            self.bulk_begun.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn restore_bulk_indexes(&self) -> StorageResult<()> {
+            self.bulk_restored.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn capture_dirty_index_snapshot(
+            &self,
+            _: &TenantContext,
+            _: ReindexCoverage<'_>,
+            _: Option<DateTime<Utc>>,
+        ) -> Vec<i64> {
+            self.dirty.clone()
+        }
+
+        async fn clear_dirty_index_snapshot(&self, _: &TenantContext, ids: &[i64]) {
+            self.cleared_dirty.lock().extend(ids);
+        }
+    }
+
+    const PLENTY: usize = 1000;
+
+    /// One server over a store: its manager and its hook, saving after every
+    /// page.
+    struct Server {
+        op: Arc<ReindexOperation>,
+        hook: ReindexOnFinish,
+    }
+
+    impl Server {
+        fn new(
+            source: &LoggedSource,
+            target: &Arc<CheckpointTarget>,
+            ledger: &Arc<CheckpointLedger>,
+        ) -> Self {
+            Self::saving_every(source, target, ledger, Duration::ZERO)
+        }
+
+        fn saving_every(
+            source: &LoggedSource,
+            target: &Arc<CheckpointTarget>,
+            ledger: &Arc<CheckpointLedger>,
+            every: Duration,
+        ) -> Self {
+            let op = Arc::new(
+                ReindexOperation::with_parts(
+                    Arc::new(source.clone()),
+                    vec![target.clone()],
+                    Arc::new(crate::search::TenantSearchRegistries::base_only()),
+                )
+                .with_checkpoint_interval(every),
+            );
+            let hook = ReindexOnFinish::new(op.clone())
+                .with_batch_size(2)
+                .with_streams(2)
+                .with_ledger(ledger.clone());
+            Self { op, hook }
+        }
+
+        async fn fire(&self, manifest: &str, types: &[&str], since: Option<DateTime<Utc>>) {
+            self.hook
+                .reindex_types_with_context(
+                    &named_tenant(CP_TENANT),
+                    types.iter().map(|t| t.to_string()).collect(),
+                    since_context(manifest, since),
+                )
+                .await;
+        }
+
+        fn only_job(&self) -> ReindexProgress {
+            let jobs = self.op.list_jobs();
+            assert_eq!(jobs.len(), 1);
+            jobs[0].clone()
+        }
+    }
+
+    fn base_fingerprint() -> String {
+        let registries = crate::search::TenantSearchRegistries::base_only();
+        let registry = registries.for_tenant(CP_TENANT);
+        let registry = registry.read();
+        checkpoint_fingerprint(&registry, 1, env!("CARGO_PKG_VERSION"))
+    }
+
+    /// A checkpoint an earlier server left behind.
+    fn left_behind(
+        types: &[&str],
+        since: Option<DateTime<Utc>>,
+        manifests: &[&str],
+        streams: Vec<StreamCheckpoint>,
+    ) -> ReindexCheckpoint {
+        ReindexCheckpoint {
+            run_id: "dead-server".to_string(),
+            scope: CheckpointScope::new(
+                types.iter().map(|t| t.to_string()),
+                since,
+                manifests.iter().map(|m| m.to_string()).collect(),
+                base_fingerprint(),
+                vec![vec![7]],
+            ),
+            progress: CheckpointProgress {
+                streams,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn walked(resource_type: &str, cursor: Option<&str>, processed: u64) -> StreamCheckpoint {
+        StreamCheckpoint {
+            cursor: cursor.map(str::to_string),
+            done: cursor.is_none(),
+            processed,
+            ..StreamCheckpoint::new(resource_type, 0, CheckpointWalk::Whole)
+        }
+    }
+
+    fn fetch(resource_type: &str, cursor: Option<&str>) -> (String, Option<String>) {
+        (resource_type.to_string(), cursor.map(str::to_string))
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_rebuild_continues_from_its_last_written_page() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        // The first server writes two of its three pages and hangs on the last.
+        let before = LoggedSource::new(6);
+        let hung = Arc::new(CheckpointTarget::new(2));
+        let first = Server::new(&before, &hung, &ledger);
+        first.fire("m-1", &["Patient"], Some(at(0))).await;
+        ledger
+            .await_that("second page never saved", |l| l.saves.lock().len() == 2)
+            .await;
+        let stored = ledger.stored().unwrap();
+        assert_eq!(
+            stored.progress.streams,
+            vec![walked("Patient", Some("4"), 4)]
+        );
+        assert_eq!(stored.scope.dirty_snapshots, vec![vec![100]]);
+
+        // The next server's floor is later; the walk keeps the original one.
+        let after = LoggedSource::new(6);
+        let target = Arc::new(CheckpointTarget {
+            dirty: vec![100, 200],
+            ..CheckpointTarget::new(PLENTY)
+        });
+        let second = Server::new(&after, &target, &ledger);
+        second.fire("m-1", &["Patient"], Some(at(1))).await;
+        ledger.await_gone().await;
+
+        assert_eq!(after.fetched(), vec![fetch("Patient", Some("4"))]);
+        assert_eq!(target.written(), vec!["p4", "p5"]);
+        let job = second.only_job();
+        assert_eq!(job.status, ReindexStatus::Completed);
+        assert_eq!((job.processed_resources, job.total_resources), (6, 6));
+        assert_eq!(job.updated_since, Some(at(0).to_rfc3339()));
+        assert_eq!(
+            *target.cleared_dirty.lock(),
+            vec![100],
+            "a marker newer than the original snapshot survives"
+        );
+        assert_eq!(
+            ledger.events()[3..],
+            [
+                LedgerEvent::Begin,
+                LedgerEvent::Save(vec!["Patient".to_string()]),
+                LedgerEvent::Finished("m-1".to_string()),
+                LedgerEvent::Clear,
+            ],
+            "done, then the marker, then the checkpoint"
+        );
+    }
+
+    /// After a power cut the store may still be starting when the rebuild asks for
+    /// its checkpoint. One that never answers does not hold the rebuild back.
+    #[tokio::test]
+    async fn a_checkpoint_that_cannot_be_read_at_first_is_still_continued() {
+        for (failing, first_page) in [(3, Some("4")), (usize::MAX, None)] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            ledger.put(left_behind(
+                &["Patient"],
+                None,
+                &["m-1"],
+                vec![walked("Patient", Some("4"), 4)],
+            ));
+            ledger.failing_loads.store(failing, Ordering::SeqCst);
+            let source = LoggedSource::new(6);
+            let target = Arc::new(CheckpointTarget::new(PLENTY));
+            let server = Server::new(&source, &target, &ledger);
+            server.fire("m-1", &["Patient"], None).await;
+            ledger.await_finished("m-1").await;
+            assert_eq!(source.fetched()[0], fetch("Patient", first_page));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prefetched_page_does_not_move_the_stored_cursor() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        let source = LoggedSource {
+            prefetch: true,
+            ..LoggedSource::new(8)
+        };
+        let target = Arc::new(CheckpointTarget::new(1));
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Patient"], None).await;
+        ledger
+            .await_that("the third page was never prefetched", |_| {
+                source.fetched().contains(&fetch("Patient", Some("4")))
+            })
+            .await;
+        let stored = ledger.stored().unwrap();
+        assert_eq!(
+            stored.progress.streams,
+            vec![walked("Patient", Some("2"), 2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn saves_are_spaced_but_the_first_page_and_the_end_are_not_delayed() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        let source = LoggedSource::new(10);
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        let server = Server::saving_every(&source, &target, &ledger, Duration::from_secs(3600));
+        server.fire("m-1", &["Patient"], None).await;
+        ledger.await_gone().await;
+        let saves = ledger.saves.lock().clone();
+        assert_eq!(saves.len(), 2);
+        assert_eq!(saves[0].streams, vec![walked("Patient", Some("2"), 2)]);
+        assert_eq!(saves[1].streams, vec![walked("Patient", None, 10)]);
+    }
+
+    #[tokio::test]
+    async fn finished_types_are_not_read_again() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        ledger.put(left_behind(
+            &["Condition", "Patient"],
+            None,
+            &["m-1"],
+            vec![walked("Condition", None, 4)],
+        ));
+        let source = LoggedSource {
+            boundaries: Some(Vec::new()),
+            ..LoggedSource::new(4)
+        };
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Condition", "Patient"], None).await;
+        ledger.await_gone().await;
+        assert_eq!(
+            source.fetched(),
+            vec![fetch("Patient", None), fetch("Patient", Some("2"))]
+        );
+        assert_eq!(server.only_job().processed_resources, 8);
+        assert_eq!(*target.cleared_dirty.lock(), vec![7]);
+    }
+
+    /// The marker's clear was lost with the power: the rebuild is recognized as
+    /// done, reads nothing, drops no index, builds those an earlier run could
+    /// not, and clears the marker.
+    #[tokio::test]
+    async fn a_finished_rebuild_with_its_marker_still_set_only_clears_the_marker() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        ledger.put(left_behind(
+            &["Patient"],
+            None,
+            &["m-1"],
+            vec![walked("Patient", None, 6)],
+        ));
+        let source = LoggedSource::new(6);
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        let mut server = Server::new(&source, &target, &ledger);
+        server.hook = server.hook.with_bulk_index_rebuild(true);
+        server.fire("m-1", &["Patient"], Some(at(3))).await;
+        ledger.await_gone().await;
+        assert!(source.fetched().is_empty());
+        assert!(target.written().is_empty());
+        assert_eq!(target.bulk_begun.load(Ordering::SeqCst), 0);
+        assert_eq!(target.bulk_restored.load(Ordering::SeqCst), 1);
+        assert!(
+            ledger
+                .events()
+                .contains(&LedgerEvent::Finished("m-1".to_string()))
+        );
+        let job = server.only_job();
+        assert_eq!(job.status, ReindexStatus::Completed);
+        assert_eq!((job.processed_resources, job.total_resources), (6, 6));
+    }
+
+    #[tokio::test]
+    async fn the_checkpoint_stays_while_the_marker_could_not_be_cleared() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        ledger.keep_markers.store(true, Ordering::SeqCst);
+        let source = LoggedSource::new(2);
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Patient"], Some(at(0))).await;
+        ledger.await_finished("m-1").await;
+        await_automatic_idle(&server.op).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(ledger.stored().unwrap().progress.is_type_done("Patient"));
+    }
+
+    /// A restart would skip a resource left behind the cursor and call the
+    /// rebuild clean, so the stored cursor stays before it.
+    #[tokio::test]
+    async fn a_transient_failure_freezes_the_stored_cursor() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        let source = LoggedSource::new(8);
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        target.inner.transient_once.lock().insert("p3".to_string());
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Patient"], Some(at(0))).await;
+        ledger.await_gone().await;
+
+        let saves = ledger.saves.lock().clone();
+        assert_eq!(saves.len(), 1, "nothing is saved past the failed page");
+        assert_eq!(saves[0].streams, vec![walked("Patient", Some("2"), 2)]);
+        // The run itself went on, and its retry covered only the resource.
+        let written = target.written();
+        assert_eq!(written.len(), 9);
+        assert_eq!(written.last().unwrap(), "p3");
+        assert_eq!(server.op.list_jobs().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn permanent_failures_before_the_cursor_are_not_forgotten() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        ledger.put(left_behind(
+            &["Patient"],
+            None,
+            &["m-1"],
+            vec![StreamCheckpoint {
+                failed: 1,
+                ..walked("Patient", Some("4"), 4)
+            }],
+        ));
+        let source = LoggedSource::new(6);
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Patient"], None).await;
+        ledger.await_gone().await;
+        let job = server.only_job();
+        assert!(job.has_only_permanent_errors());
+        assert_eq!(job.error_count(), 1);
+        assert!(target.cleared_dirty.lock().is_empty());
+        assert!(target.inner.completed.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stored_id_ranges_are_reused() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        let range = |stream, start: Option<&str>, end: Option<&str>, cursor: Option<&str>| {
+            StreamCheckpoint {
+                stream,
+                walk: CheckpointWalk::IdRange {
+                    start: start.map(str::to_string),
+                    end: end.map(str::to_string),
+                },
+                ..walked("Patient", cursor, 2)
+            }
+        };
+        ledger.put(left_behind(
+            &["Patient"],
+            None,
+            &["m-1"],
+            vec![
+                range(0, None, Some("p2"), None),
+                range(1, Some("p2"), None, Some("2")),
+            ],
+        ));
+        // No `boundaries`: splitting the type again panics.
+        let source = LoggedSource::new(6);
+        let target = Arc::new(CheckpointTarget {
+            streams: 2,
+            ..CheckpointTarget::new(PLENTY)
+        });
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Patient"], None).await;
+        ledger.await_gone().await;
+        assert_eq!(source.fetched(), vec![fetch("Patient", Some("2"))]);
+        assert_eq!(target.written(), vec!["p4", "p5"]);
+        assert_eq!(server.only_job().processed_resources, 6);
+    }
+
+    #[tokio::test]
+    async fn a_split_type_stores_one_cursor_per_range() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        let source = LoggedSource {
+            boundaries: Some(vec!["p4".to_string()]),
+            ..LoggedSource::new(8)
+        };
+        let target = Arc::new(CheckpointTarget {
+            streams: 2,
+            ..CheckpointTarget::new(PLENTY)
+        });
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Patient"], None).await;
+        ledger.await_gone().await;
+        let last = ledger.saves.lock().last().cloned().unwrap();
+        assert_eq!(last.streams.len(), 2);
+        assert!(last.streams.iter().all(|s| s.done && s.processed == 4));
+        assert_eq!(
+            last.streams[1].walk,
+            CheckpointWalk::IdRange {
+                start: Some("p4".to_string()),
+                end: None
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_of_other_work_is_discarded() {
+        let base = || {
+            left_behind(
+                &["Patient"],
+                Some(at(1)),
+                &["m-1"],
+                vec![walked("Patient", Some("2"), 2)],
+            )
+        };
+        let mut other_parameters = base();
+        other_parameters.scope.fingerprint = "older".to_string();
+        for (why, stored, manifest, since) in [
+            ("another manifest", base(), "m-9", Some(at(1))),
+            ("other parameters", other_parameters, "m-1", Some(at(1))),
+            ("an earlier floor", base(), "m-1", Some(at(0))),
+        ] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            ledger.put(stored);
+            let source = LoggedSource::new(4);
+            let target = Arc::new(CheckpointTarget::new(PLENTY));
+            let server = Server::new(&source, &target, &ledger);
+            server.fire(manifest, &["Patient"], since).await;
+            ledger.await_gone().await;
+            assert_eq!(source.fetched()[0], fetch("Patient", None), "{why}");
+            let job = server.only_job();
+            assert_eq!(job.processed_resources, job.total_resources, "{why}");
+            assert_eq!(*target.cleared_dirty.lock(), vec![100], "{why}");
+        }
+    }
+
+    /// An index with one shard.
+    fn index(identity: &str, written: i64, reached: i64) -> IndexState {
+        IndexState {
+            identity: identity.to_string(),
+            written: BTreeMap::from([("0".to_string(), written)]),
+            reached: BTreeMap::from([("0".to_string(), reached)]),
+        }
+    }
+
+    /// A rebuild whose index goes back while it runs finishes, but the pages it
+    /// counted before that must not be skipped by another one.
+    #[tokio::test]
+    async fn an_index_that_goes_back_during_a_rebuild_drops_its_checkpoint() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        let target = Arc::new(CheckpointTarget {
+            index: parking_lot::Mutex::new(Ok(Some(index("a", 5, 5)))),
+            ..CheckpointTarget::new(1)
+        });
+        let server = Server::new(&LoggedSource::new(6), &target, &ledger);
+        server.fire("m-1", &["Patient"], None).await;
+        ledger
+            .await_that("first page never saved", |l| l.saves.lock().len() == 1)
+            .await;
+
+        *target.index.lock() = Ok(Some(index("a", 3, 3)));
+        target.permits.add_permits(1);
+        ledger.await_gone().await;
+        *target.index.lock() = Ok(Some(index("a", 8, 8)));
+        target.permits.add_permits(PLENTY);
+        ledger.await_finished("m-1").await;
+        assert_eq!(ledger.saves.lock().len(), 1);
+        assert_eq!(server.only_job().processed_resources, 6);
+    }
+
+    /// Not being able to ask which index a type goes to costs the progress of
+    /// that type, not of the ones before it.
+    #[tokio::test]
+    async fn a_type_whose_index_could_not_be_asked_is_the_only_one_repeated() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        let target = Arc::new(CheckpointTarget {
+            index: parking_lot::Mutex::new(Ok(Some(index("a", 5, 5)))),
+            ..CheckpointTarget::new(1)
+        });
+        let source = LoggedSource::new(4);
+        let first = Server::new(&source, &target, &ledger);
+        first.fire("m-1", &["Condition", "Patient"], None).await;
+        ledger
+            .await_that("first page never saved", |l| l.saves.lock().len() == 1)
+            .await;
+
+        *target.index.lock() = Err(());
+        target.permits.add_permits(1);
+        ledger
+            .await_that("the second type never started", |_| {
+                source.fetched().contains(&fetch("Patient", None))
+            })
+            .await;
+        *target.index.lock() = Ok(Some(index("a", 7, 7)));
+        target.permits.add_permits(1);
+        ledger
+            .await_that("the checkpoint was not kept", |l| l.saves.lock().len() == 2)
+            .await;
+        assert_eq!(
+            ledger.stored().unwrap().progress.streams,
+            vec![walked("Condition", None, 4)]
+        );
+
+        let source = LoggedSource::new(4);
+        let after = Arc::new(CheckpointTarget {
+            index: parking_lot::Mutex::new(Ok(Some(index("a", 7, 7)))),
+            ..CheckpointTarget::new(PLENTY)
+        });
+        let second = Server::new(&source, &after, &ledger);
+        second.fire("m-1", &["Condition", "Patient"], None).await;
+        ledger.await_gone().await;
+        assert_eq!(
+            source.fetched(),
+            vec![fetch("Patient", None), fetch("Patient", Some("2"))]
+        );
+        assert_eq!(second.only_job().processed_resources, 8);
+    }
+
+    /// An index the checkpoint's store does not hold can be lost on its own. One
+    /// that cannot be asked fails the run and costs no progress.
+    #[tokio::test]
+    async fn a_checkpoint_is_continued_only_over_the_index_it_describes() {
+        for (before, after, continued) in [
+            (
+                Some(index("a", 5, 9)),
+                Ok(Some(index("a", 5, 5))),
+                Some(true),
+            ),
+            (
+                Some(index("a", 5, 9)),
+                Ok(Some(index("a", 4, 4))),
+                Some(false),
+            ),
+            (
+                Some(index("a", 5, 9)),
+                Ok(Some(index("b", 5, 5))),
+                Some(false),
+            ),
+            (None, Ok(Some(index("a", 5, 5))), Some(false)),
+            (Some(index("a", 5, 9)), Ok(None), Some(false)),
+            (Some(index("a", 5, 9)), Err(()), None),
+        ] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            let hung = Arc::new(CheckpointTarget {
+                index: parking_lot::Mutex::new(Ok(before)),
+                ..CheckpointTarget::new(1)
+            });
+            let first = Server::new(&LoggedSource::new(4), &hung, &ledger);
+            first.fire("m-1", &["Patient"], None).await;
+            ledger
+                .await_that("first page never saved", |l| l.saves.lock().len() == 1)
+                .await;
+            let stored = ledger.stored().unwrap();
+
+            let source = LoggedSource::new(4);
+            let target = Arc::new(CheckpointTarget {
+                index: parking_lot::Mutex::new(after.clone()),
+                dirty: vec![200],
+                ..CheckpointTarget::new(PLENTY)
+            });
+            let second = Server::new(&source, &target, &ledger);
+            second.fire("m-1", &["Patient"], None).await;
+            let Some(continued) = continued else {
+                await_automatic_idle(&second.op).await;
+                assert!(source.fetched().is_empty());
+                assert_eq!(ledger.stored(), Some(stored));
+                continue;
+            };
+            ledger.await_gone().await;
+            let (cursor, dirty) = if continued {
+                (Some("2"), 100)
+            } else {
+                (None, 200)
+            };
+            assert_eq!(source.fetched()[0], fetch("Patient", cursor), "{after:?}");
+            assert_eq!(*target.cleared_dirty.lock(), vec![dirty], "{after:?}");
+            assert_eq!(second.only_job().processed_resources, 4, "{after:?}");
+        }
+    }
+
+    /// Two commits of one version may extract different entries.
+    #[tokio::test]
+    async fn only_the_same_build_continues_a_checkpoint() {
+        for (build, first_cursor) in [("1.0 (git aaa)", Some("2")), ("1.0 (git bbb)", None)] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            let mut stored = left_behind(
+                &["Patient"],
+                Some(at(0)),
+                &["m-1"],
+                vec![walked("Patient", Some("2"), 2)],
+            );
+            let registries = Arc::new(crate::search::TenantSearchRegistries::base_only());
+            stored.scope.fingerprint = checkpoint_fingerprint(
+                &registries.for_tenant(CP_TENANT).read(),
+                1,
+                "1.0 (git aaa)",
+            );
+            ledger.put(stored);
+            let source = LoggedSource::new(4);
+            let op = ReindexOperation::with_parts(
+                Arc::new(source.clone()),
+                vec![Arc::new(CheckpointTarget::new(PLENTY))],
+                registries,
+            )
+            .with_build_id(build);
+            ReindexOnFinish::new(Arc::new(op))
+                .with_batch_size(2)
+                .with_ledger(ledger.clone())
+                .reindex_types_with_context(
+                    &named_tenant(CP_TENANT),
+                    vec!["Patient".to_string()],
+                    since_context("m-1", Some(at(0))),
+                )
+                .await;
+            ledger.await_gone().await;
+            assert_eq!(
+                source.fetched()[0],
+                fetch("Patient", first_cursor),
+                "{build}"
+            );
+        }
+    }
+
+    /// `clearOnly` on a target that does not keep the checkpoint itself, as an
+    /// Elasticsearch secondary: what the checkpoint counts is gone, so it goes.
+    #[tokio::test]
+    async fn clear_only_discards_the_checkpoint_of_an_interrupted_rebuild() {
+        for (request, kept) in [
+            (
+                ReindexRequest::for_types(["Observation"]).clear_only(),
+                false,
+            ),
+            (ReindexRequest::all().clear_only(), false),
+            (ReindexRequest::all(), true),
+        ] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            ledger.put(left_behind(
+                &["Patient"],
+                Some(at(0)),
+                &["m-1"],
+                vec![walked("Patient", Some("2"), 2)],
+            ));
+            let target = Arc::new(CheckpointTarget::new(PLENTY));
+            let server = Server::new(&LoggedSource::new(4), &target, &ledger);
+            let (_, exit) = server
+                .op
+                .start_tracked(named_tenant(CP_TENANT), request, None)
+                .await
+                .unwrap();
+            exit.await.unwrap();
+            assert_eq!(server.only_job().status, ReindexStatus::Completed);
+            assert_eq!(ledger.stored().is_some(), kept);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cursor_the_source_rejects_restarts_the_stream() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        ledger.put(left_behind(
+            &["Patient"],
+            Some(at(0)),
+            &["m-1"],
+            vec![walked("Patient", Some("old-format"), 2)],
+        ));
+        let source = LoggedSource {
+            reject_cursors: true,
+            ..LoggedSource::new(4)
+        };
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Patient"], Some(at(0))).await;
+        ledger.await_gone().await;
+        assert_eq!(target.written(), vec!["p0", "p1", "p2", "p3"]);
+        assert_eq!(server.only_job().processed_resources, 4);
+    }
+
+    /// Losing the checkpoint (another server took it over, or a purge removed
+    /// it) costs the run nothing but its saves.
+    #[tokio::test]
+    async fn a_run_that_loses_its_checkpoint_stops_saving_and_finishes() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        ledger.steal.store(true, Ordering::SeqCst);
+        let source = LoggedSource::new(8);
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Patient"], Some(at(0))).await;
+        ledger.await_finished("m-1").await;
+        assert_eq!(ledger.saves.lock().len(), 1);
+        assert_eq!(target.written().len(), 8);
+        assert_eq!(server.only_job().status, ReindexStatus::Completed);
+        assert_eq!(*target.cleared_dirty.lock(), vec![100]);
+    }
+
+    /// Manifests rebuilt together come back one by one: the first resumes the
+    /// rebuild, and the others find it done.
+    #[tokio::test]
+    async fn the_checkpoint_serves_every_manifest_it_names() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        ledger.put(left_behind(
+            &["Condition", "Patient"],
+            Some(at(0)),
+            &["m-1", "m-2"],
+            vec![walked("Patient", Some("2"), 2)],
+        ));
+        let source = LoggedSource::new(4);
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        let server = Server::new(&source, &target, &ledger);
+        server.fire("m-1", &["Patient"], Some(at(0))).await;
+        ledger
+            .await_that("m-1 was never recorded as finished", |l| {
+                l.stored()
+                    .is_some_and(|c| c.progress.finished_manifests.contains("m-1"))
+            })
+            .await;
+        assert!(
+            target.cleared_dirty.lock().is_empty(),
+            "Condition is still owed, and the snapshot covers it"
+        );
+        server
+            .fire("m-2", &["Condition", "Patient"], Some(at(2)))
+            .await;
+        ledger.await_gone().await;
+        assert_eq!(
+            source.fetched(),
+            vec![
+                fetch("Patient", Some("2")),
+                fetch("Condition", None),
+                fetch("Condition", Some("2")),
+            ]
+        );
+        assert_eq!(*target.cleared_dirty.lock(), vec![7]);
+    }
+
+    /// A start enqueues the manifests one by one, and the driver may only look
+    /// once all are pending. The interrupted rebuild still continues, and what
+    /// the other manifest owes is walked from its beginning.
+    #[tokio::test]
+    async fn a_manifest_the_checkpoint_does_not_name_waits_for_the_resumed_rebuild() {
+        for since in [Some(at(0)), None] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            ledger.put(left_behind(
+                &["Patient"],
+                since,
+                &["m-1"],
+                vec![walked("Patient", Some("2"), 2)],
+            ));
+            let source = LoggedSource::new(4);
+            let target = Arc::new(CheckpointTarget::new(PLENTY));
+            let server = Server::new(&source, &target, &ledger);
+            // The driver is a task of this same thread: it does not run between
+            // these two.
+            server.fire("m-1", &["Patient"], since).await;
+            server.fire("m-2", &["Condition", "Patient"], since).await;
+            ledger.await_finished("m-2").await;
+            await_automatic_idle(&server.op).await;
+            assert_eq!(
+                source.fetched(),
+                vec![
+                    fetch("Patient", Some("2")),
+                    fetch("Condition", None),
+                    fetch("Condition", Some("2")),
+                    fetch("Patient", None),
+                    fetch("Patient", Some("2")),
+                ]
+            );
+            assert_eq!(server.op.list_jobs().len(), 2);
+            let finished: Vec<_> = ledger
+                .events()
+                .into_iter()
+                .filter(|event| matches!(event, LedgerEvent::Finished(_)))
+                .collect();
+            assert_eq!(
+                finished,
+                [
+                    LedgerEvent::Finished("m-1".to_string()),
+                    LedgerEvent::Finished("m-2".to_string()),
+                ]
+            );
+        }
+    }
+
+    /// The same for a manifest small enough to be rebuilt by id: its resources
+    /// may be behind the cursor, so the resumed walk does not cover them.
+    #[tokio::test]
+    async fn resources_queued_next_to_a_resumed_rebuild_are_still_rebuilt() {
+        for since in [Some(at(0)), None] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            ledger.put(left_behind(
+                &["Patient"],
+                since,
+                &["m-1"],
+                vec![walked("Patient", Some("2"), 2)],
+            ));
+            let source = LoggedSource::new(4);
+            let target = Arc::new(CheckpointTarget::new(PLENTY));
+            let server = Server::new(&source, &target, &ledger);
+            server.fire("m-1", &["Patient"], since).await;
+            server
+                .hook
+                .reindex_resources_with_context(
+                    &named_tenant(CP_TENANT),
+                    vec![ResourceRef::new("Patient", "p0")],
+                    since_context("m-2", None),
+                )
+                .await;
+            ledger.await_finished("m-2").await;
+            await_automatic_idle(&server.op).await;
+            assert_eq!(source.fetched(), vec![fetch("Patient", Some("2"))]);
+            assert_eq!(target.written(), vec!["p2", "p3", "p0"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generation_without_a_manifest_stores_no_checkpoint() {
+        let ledger = Arc::new(CheckpointLedger::default());
+        let source = LoggedSource::new(4);
+        let target = Arc::new(CheckpointTarget::new(PLENTY));
+        let server = Server::new(&source, &target, &ledger);
+        server
+            .hook
+            .reindex_types(&named_tenant(CP_TENANT), vec!["Observation".to_string()])
+            .await;
+        await_automatic_idle(&server.op).await;
+        assert_eq!(target.written().len(), 4);
+        assert!(ledger.events().is_empty());
     }
 }
 

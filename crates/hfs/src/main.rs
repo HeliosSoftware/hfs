@@ -3465,6 +3465,7 @@ fn wire_reindex(
     audit_state: Option<&Arc<AuditMiddlewareState>>,
 ) -> Arc<ReindexOperation> {
     let op = op
+        .with_build_id(helios_rest::build_info::VERSION_STRING)
         .with_estimate_total(reindex_env_flag("HFS_REINDEX_ESTIMATE_TOTAL"))
         .with_time_scoped_parallel(reindex_env_flag("HFS_REINDEX_TIME_SCOPED_PARALLEL"))
         .with_bulk_index_rebuild_since(reindex_env_flag(
@@ -4266,16 +4267,53 @@ fn spawn_submit_workers(
     if let Some(hook) = reindex_hook.clone() {
         let jobs = jobs.clone();
         tokio::spawn(async move {
-            match jobs.list_manifests_awaiting_reindex(256).await {
+            // #4342: progress nothing will resume. A tenant that still owes a
+            // rebuild keeps its own.
+            match jobs.clear_orphaned_reindex_checkpoints().await {
+                Ok(0) => {}
+                Ok(checkpoints) => {
+                    info!(
+                        checkpoints,
+                        "removed search-index rebuild checkpoints no manifest is waiting on"
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "could not remove orphaned search-index rebuild checkpoints"
+                ),
+            }
+            match helios_persistence::core::bulk_submit_worker::all_manifests_awaiting_reindex(
+                jobs.as_ref(),
+            )
+            .await
+            {
                 Ok(pending) if !pending.is_empty() => {
                     info!(
                         manifests = pending.len(),
                         "resuming search-index rebuilds left outstanding by an earlier run"
                     );
+                    let pending =
+                        helios_persistence::core::bulk_submit_worker::order_pending_reindexes(
+                            jobs.as_ref(),
+                            pending,
+                        )
+                        .await;
+                    let (pending, empty): (Vec<_>, Vec<_>) = pending
+                        .into_iter()
+                        .partition(|manifest| !manifest.resource_types.is_empty());
+                    for manifest in &empty {
+                        helios_persistence::core::bulk_submit_worker::clear_empty_pending_reindex(
+                            jobs.as_ref(),
+                            manifest,
+                        )
+                        .await;
+                    }
+                    let resumed =
+                        helios_persistence::core::bulk_submit_worker::ResumedRebuilds::new(
+                            pending.len(),
+                        );
                     for manifest in pending {
-                        if manifest.resource_types.is_empty() {
-                            continue;
-                        }
+                        hook.wait_for_room().await;
                         helios_persistence::core::fire_deferred_reindex(
                             jobs.as_ref(),
                             hook.as_ref(),
@@ -4285,6 +4323,7 @@ fn spawn_submit_workers(
                             manifest.resource_types,
                             manifest.added_at,
                             reindex_scoping,
+                            Some(&resumed),
                         )
                         .await;
                     }
