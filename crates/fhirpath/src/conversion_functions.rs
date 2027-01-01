@@ -10,6 +10,22 @@ use rust_decimal::prelude::ToPrimitive;
 #[allow(unused_imports)]
 use std::str::FromStr;
 
+/// Parses a String as a FHIRPath Decimal: an optional sign, digits, and an
+/// optional `.` followed by digits (`(\+|-)?\d+(\.\d+)?`). Anything else,
+/// such as an exponent (`1e3`), is not a Decimal.
+pub fn parse_fhirpath_decimal(s: &str) -> Option<Decimal> {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (int_part, frac_part) = match digits.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (digits, None),
+    };
+    let all_digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(int_part) || frac_part.is_some_and(|f| !all_digits(f)) {
+        return None;
+    }
+    s.strip_prefix('+').unwrap_or(s).parse::<Decimal>().ok()
+}
+
 /// Implements the FHIRPath toDecimal() function
 ///
 /// Converts the input to a Decimal value according to FHIRPath rules.
@@ -45,8 +61,7 @@ pub fn to_decimal_function(
         EvaluationResult::Integer64(i, _, _) => EvaluationResult::decimal(Decimal::from(*i)),
         EvaluationResult::Decimal(d, _, _) => EvaluationResult::decimal(*d),
         EvaluationResult::String(s, _, _) => {
-            // Try parsing as Decimal
-            s.parse::<Decimal>()
+            parse_fhirpath_decimal(s)
                 .map(EvaluationResult::decimal)
                 .unwrap_or(EvaluationResult::Empty) // Return Empty if parsing fails
         }

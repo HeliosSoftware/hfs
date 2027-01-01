@@ -4315,7 +4315,9 @@ fn call_function_unchecked(
                 EvaluationResult::Decimal(_, _, _) => EvaluationResult::boolean(true), // Decimals can convert
                 EvaluationResult::String(s, _, _) => {
                     // Check if the string parses to a Decimal
-                    EvaluationResult::boolean(s.parse::<Decimal>().is_ok())
+                    EvaluationResult::boolean(
+                        crate::conversion_functions::parse_fhirpath_decimal(s).is_some(),
+                    )
                 }
                 // Other types are not convertible to Decimal
                 _ => EvaluationResult::boolean(false),
@@ -4376,7 +4378,18 @@ fn call_function_unchecked(
                     let lower = s.to_lowercase();
                     EvaluationResult::boolean(matches!(
                         lower.as_str(),
-                        "true" | "t" | "yes" | "1" | "1.0" | "false" | "f" | "no" | "0" | "0.0"
+                        "true"
+                            | "t"
+                            | "yes"
+                            | "y"
+                            | "1"
+                            | "1.0"
+                            | "false"
+                            | "f"
+                            | "no"
+                            | "n"
+                            | "0"
+                            | "0.0"
                     ))
                 }
                 // Other types are not convertible to Boolean
@@ -4411,8 +4424,8 @@ fn call_function_unchecked(
                     }
                 }
                 EvaluationResult::String(s, _, _) => match s.to_lowercase().as_str() {
-                    "true" | "t" | "yes" | "1" | "1.0" => EvaluationResult::boolean(true),
-                    "false" | "f" | "no" | "0" | "0.0" => EvaluationResult::boolean(false),
+                    "true" | "t" | "yes" | "y" | "1" | "1.0" => EvaluationResult::boolean(true),
+                    "false" | "f" | "no" | "n" | "0" | "0.0" => EvaluationResult::boolean(false),
                     _ => EvaluationResult::Empty,
                 },
                 EvaluationResult::Collection { .. } => unreachable!(),
@@ -5338,6 +5351,11 @@ fn call_function_unchecked(
                 None
             };
             Ok(match (invocation_base, &args[0]) {
+                // An empty string, or an empty regex, says nothing: empty.
+                (
+                    EvaluationResult::String(s, _, _),
+                    EvaluationResult::String(regex_pattern, _, _),
+                ) if s.is_empty() || regex_pattern.is_empty() => EvaluationResult::Empty,
                 (
                     EvaluationResult::String(s, _, _),
                     EvaluationResult::String(regex_pattern, _, _),
@@ -5392,6 +5410,11 @@ fn call_function_unchecked(
                 None
             };
             Ok(match (invocation_base, &args[0]) {
+                // An empty string, or an empty regex, says nothing: empty.
+                (
+                    EvaluationResult::String(s, _, _),
+                    EvaluationResult::String(regex_pattern, _, _),
+                ) if s.is_empty() || regex_pattern.is_empty() => EvaluationResult::Empty,
                 (
                     EvaluationResult::String(s, _, _),
                     EvaluationResult::String(regex_pattern, _, _),
@@ -6651,6 +6674,19 @@ fn call_function_unchecked(
 
                     // Calculate base^exponent
                     match power_decimal(decimal, exponent) {
+                        // An Integer to an Integer power that is a whole
+                        // number is an Integer: outside the 32-bit Integer
+                        // range it is empty. (2.power(-1) stays 0.5.)
+                        Ok(result)
+                            if matches!(exponent_arg, EvaluationResult::Integer(..))
+                                && result.fract() == Decimal::ZERO =>
+                        {
+                            Ok(result
+                                .to_i64()
+                                .filter(|v| fits_integer(*v))
+                                .map(EvaluationResult::integer)
+                                .unwrap_or(EvaluationResult::Empty))
+                        }
                         Ok(result) => {
                             // Check if result is an integer to return the most appropriate type
                             if result.fract() == Decimal::ZERO
