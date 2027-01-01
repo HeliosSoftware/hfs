@@ -1074,10 +1074,12 @@ pub fn parser<'src>()
     // DELIMITEDIDENTIFIER: '`' (ESC | .)*? '`'
     let delimited_identifier = just('`')
         .ignore_then(
+            // A name has at least one character: `` is a syntax error.
             none_of("\\`")
                 .map(|c: char| c as u32)
                 .or(esc)
                 .repeated()
+                .at_least(1)
                 .collect::<Vec<u32>>(),
         )
         .then_ignore(just('`'))
@@ -1834,10 +1836,12 @@ pub fn spanned_parser<'src>()
 
     let delimited_identifier = just('`')
         .ignore_then(
+            // A name has at least one character: `` is a syntax error.
             none_of("\\`")
                 .map(|c: char| c as u32)
                 .or(esc)
                 .repeated()
+                .at_least(1)
                 .collect::<Vec<u32>>(),
         )
         .then_ignore(just('`'))
