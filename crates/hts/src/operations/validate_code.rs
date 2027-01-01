@@ -425,6 +425,8 @@ fn build_validate_response_inner(
     }
     if let Some(u) = unknown_system {
         parameter.push(json!({"name": "x-unknown-system", "valueCanonical": u}));
+    } else if let Some(ref canonical) = resp.unknown_system {
+        parameter.push(json!({"name": "x-unknown-system", "valueCanonical": canonical}));
     }
     if let Some(ref canonical) = resp.caused_by_unknown_system {
         parameter.push(json!({"name": "x-caused-by-unknown-system", "valueCanonical": canonical}));
@@ -1557,7 +1559,13 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
     // populates `resp.cs_version` with the CS version it picked; fall back
     // to the stored_version (latest) when the backend didn't set it (e.g.
     // older backends or paths that bypass finish_validate_code_response).
-    let version: Option<String> = resp.cs_version.take().or(stored_version.clone());
+    // An answer that reports a version nobody has beside a miss
+    // (`unknown_system`) names no version: none was used for that version.
+    let version: Option<String> = resp.cs_version.take().or_else(|| {
+        stored_version
+            .clone()
+            .filter(|_| resp.unknown_system.is_none())
+    });
 
     // Search to determine if the system URL exists as a CodeSystem. This is a
     // more reliable existence check than `stored_version.is_some()` — a CS
@@ -2641,6 +2649,7 @@ async fn supplement_url_in_coding_error<B: TerminologyBackend>(
             caused_by_unknown_system: None,
             concept_status: None,
             normalized_code: None,
+            unknown_system: None,
         },
         code,
         Some(system_url),
@@ -4017,6 +4026,7 @@ fn coding_without_system_response(code: &str, vs_label: &str) -> Value {
             caused_by_unknown_system: None,
             concept_status: None,
             normalized_code: None,
+            unknown_system: None,
         },
         Some(code),
         None,
@@ -5328,6 +5338,147 @@ pub(crate) async fn process_vs_validate_code_against<B: TerminologyBackend>(
 /// Display lookups for the "Display 1" / "inactive" / "version" echo
 /// parameters delegate to the underlying CodeSystem via
 /// `CodeSystemOperations::validate_code`.
+/// The version part of `ValueSet/$validate-code` for one code of `system`
+/// against a value set the request carries, by the rules of the path for a
+/// stored value set (#4266).
+#[derive(Default)]
+struct InlineVersion {
+    /// The version to validate the code in, when the request chooses one:
+    /// `force-system-version`, else the version the code comes with, else
+    /// `system-version` when the value set does not pin a version itself.
+    used: Option<String>,
+    /// What the version the code comes with, or the `system-version`
+    /// default, says against the versions there are and the includes of the
+    /// value set (`cs_version_mismatch`).
+    conflict: Option<crate::backends::validate_answer::VersionConflict>,
+    /// The conflict is about the `system-version` default, not a version the
+    /// code comes with: the answer then names no version, as for a stored
+    /// value set (`VersionReport::finish`).
+    from_default: bool,
+}
+
+impl InlineVersion {
+    /// `caller` is the version the code comes with (`Coding.version`, or
+    /// `version` / `systemVersion` for a bare code); `locations` are the
+    /// version and system elements the issues point at.
+    async fn of<B: TerminologyBackend>(
+        backend: &B,
+        ctx: &TenantContext,
+        params: &[Value],
+        value_set: &Value,
+        system: &str,
+        caller: Option<&str>,
+        (version_loc, system_loc): (&str, &str),
+    ) -> Self {
+        let resolve = |pattern: String| async move {
+            resolve_cs_version_pattern(backend, ctx, system, &pattern)
+                .await
+                .unwrap_or(pattern)
+        };
+        let force = collect_canonical_params(params, "force-system-version");
+        if let Some(pattern) = find_pin_for_system(&force, system) {
+            return Self {
+                used: Some(resolve(pattern.to_string()).await),
+                ..Self::default()
+            };
+        }
+        let defaults = collect_canonical_params(params, "system-version");
+        // The value set's own pin is applied by its expansion; a default
+        // applies only to an include that pins nothing.
+        let default = find_pin_for_system(&defaults, system).filter(|_| {
+            vs_include_pin_for_system(value_set, system)
+                .flatten()
+                .is_none()
+        });
+        let (asked, from_default) = match (caller, default) {
+            (Some(version), _) => (Some(version.to_string()), false),
+            (None, Some(pattern)) => (Some(resolve(pattern.to_string()).await), true),
+            (None, None) => (None, false),
+        };
+        if let Some(version) = asked.as_deref() {
+            let candidates = code_system_candidates(backend, ctx, system).await;
+            let compose = value_set.get("compose").map(Value::to_string);
+            let conflict = crate::backends::validate_answer::cs_version_mismatch(
+                &candidates,
+                system,
+                version,
+                compose.as_deref(),
+                value_set.get("version").and_then(Value::as_str),
+                version_loc,
+                system_loc,
+            );
+            let used = conflict.is_none().then(|| {
+                crate::backends::validate_answer::resolve_ver_against_candidates(
+                    &candidates,
+                    version,
+                )
+                .unwrap_or_else(|| version.to_string())
+            });
+            return Self {
+                used,
+                conflict,
+                from_default,
+            };
+        }
+        Self::default()
+    }
+}
+
+/// The versions of `system` there are, stored and supplied with the request,
+/// as the `(id, version)` rows `cs_version_mismatch` reads: the one an
+/// unversioned reference means first.
+async fn code_system_candidates<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    system: &str,
+) -> Vec<(String, Option<String>)> {
+    let default = CodeSystemOperations::code_system_version_for_url(backend, ctx, system)
+        .await
+        .ok()
+        .flatten();
+    let hits = CodeSystemOperations::search(
+        backend,
+        ctx,
+        crate::types::ResourceSearchQuery {
+            url: Some(system.to_string()),
+            count: Some(256),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_or_default();
+    let mut versions: Vec<Option<String>> = Vec::new();
+    if default.is_some() {
+        versions.push(default);
+    }
+    for hit in &hits {
+        let version = hit
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if !versions.contains(&version) {
+            versions.push(version);
+        }
+    }
+    versions
+        .into_iter()
+        .enumerate()
+        .map(|(index, version)| (index.to_string(), version))
+        .collect()
+}
+
+/// The version and system elements of a code's request form, for issues.
+fn version_locations(req_path: RequestPath, cc_index: usize) -> (String, String) {
+    match req_path {
+        RequestPath::BareCode => ("version".into(), "system".into()),
+        RequestPath::Coding => ("Coding.version".into(), "Coding.system".into()),
+        RequestPath::CodeableConcept => {
+            let coding = cc_coding_path(cc_index);
+            (format!("{coding}.version"), format!("{coding}.system"))
+        }
+    }
+}
+
 async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     state: &AppState<B>,
     params: &[Value],
@@ -5359,14 +5510,24 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     // Extract the input coding/code (priority: coding → code → codeableConcept).
     // For CodeableConcept, try each coding first-to-last (IG "first match wins").
     let cc_value = find_codeable_concept_param(params);
+    // The version each attempt comes with, and its place in the
+    // CodeableConcept, in the order of `coding_attempts` (#4266).
+    let mut attempt_versions: Vec<(Option<String>, usize)> = Vec::new();
     let coding_attempts: Vec<(Option<String>, String, Option<String>, RequestPath)> =
-        if let Some((sys, cd, disp, _ver)) = extract_coding_full(params, "coding") {
+        if let Some((sys, cd, disp, ver)) = extract_coding_full(params, "coding") {
             let sys_opt = if sys.is_empty() { None } else { Some(sys) };
+            attempt_versions.push((ver.filter(|v| !v.is_empty()), 0));
             vec![(sys_opt, cd, disp, RequestPath::Coding)]
         } else if let Some(cd) = find_str_param(params, "code") {
             // An empty `system` names nothing.
             let system = find_str_param(params, "system").filter(|s| !s.is_empty());
             ensure_code_names_its_system(params, system.as_deref())?;
+            attempt_versions.push((
+                find_str_param(params, "version")
+                    .or_else(|| find_str_param(params, "systemVersion"))
+                    .filter(|v| !v.is_empty()),
+                0,
+            ));
             vec![(
                 system,
                 cd,
@@ -5377,7 +5538,8 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             let attempts: Vec<_> = coding_entries_from_codeable_concept(cc)
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|c| {
+                .enumerate()
+                .filter_map(|(index, c)| {
                     let code = c
                         .get("code")
                         .and_then(|v| v.as_str())
@@ -5394,7 +5556,26 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                         .get("display")
                         .and_then(|v| v.as_str())
                         .map(str::to_string);
-                    Some((Some(system), code, display, RequestPath::CodeableConcept))
+                    let version = c
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                    Some((
+                        Some(system),
+                        code,
+                        display,
+                        RequestPath::CodeableConcept,
+                        version,
+                        index,
+                    ))
+                })
+                .collect();
+            let attempts: Vec<_> = attempts
+                .into_iter()
+                .map(|(system, code, display, path, version, index)| {
+                    attempt_versions.push((version, index));
+                    (system, code, display, path)
                 })
                 .collect();
             if attempts.is_empty() {
@@ -5532,9 +5713,10 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
 
     // Try each coding attempt (first-to-last for CodeableConcept) until one
     // is found in the inline VS expansion.
-    for (in_system, in_code, in_display) in coding_attempts
+    for (attempt, (in_system, in_code, in_display)) in coding_attempts
         .iter()
         .map(|(s, c, d, _)| (s.clone(), c.clone(), d.clone()))
+        .enumerate()
     {
         // Membership check: match by (system, code) when system is supplied,
         // else by code alone (and infer the system from the matched entry).
@@ -5608,6 +5790,56 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             .or_else(|| in_system.clone());
 
         if let Some(concept) = matched {
+            // The version the request asks the code to be validated in, as
+            // for a stored value set (#4266). A stored expansion is refused
+            // a request about versions before this.
+            let (caller_version, cc_index) =
+                attempt_versions.get(attempt).cloned().unwrap_or_default();
+            let (version_loc, system_loc) = version_locations(req_path, cc_index);
+            let version = if answered_from_stored {
+                InlineVersion::default()
+            } else {
+                InlineVersion::of(
+                    state.backend(),
+                    &ctx,
+                    params,
+                    &value_set.resource,
+                    &concept.system,
+                    caller_version.as_deref(),
+                    (&version_loc, &system_loc),
+                )
+                .await
+            };
+            // The code is in the value set, but not in the version the
+            // request names: it cannot be validated there.
+            if let Some((issues, caused_by, echo_version)) = version.conflict {
+                let echo_version = echo_version.filter(|_| !version.from_default);
+                let mut texts: Vec<&str> = issues
+                    .iter()
+                    .filter(|i| i.severity == "error")
+                    .map(|i| i.text.as_str())
+                    .collect();
+                texts.sort_unstable();
+                let resp = ValidateCodeResponse {
+                    result: false,
+                    message: Some(texts.join("; ")),
+                    display: concept.display.clone(),
+                    system: Some(concept.system.clone()),
+                    cs_version: echo_version.clone(),
+                    issues,
+                    caused_by_unknown_system: caused_by,
+                    ..Default::default()
+                };
+                return Ok(build_validate_response(
+                    resp,
+                    Some(&in_code),
+                    Some(&concept.system),
+                    echo_version.as_deref(),
+                    cc_value.as_ref(),
+                    None,
+                    req_path,
+                ));
+            }
             // Look up canonical display + CodeSystem version via the CS
             // validate-code path. The expansion entry's `display` is sufficient
             // for the membership echo, but the CS path also computes
@@ -5621,10 +5853,12 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 // A code system that comes with the request is asked in the
                 // version the value set draws the code from: the request may
                 // supply several.
-                version: concept
-                    .version
-                    .clone()
-                    .filter(|_| state.backend().supplied_with_request(&concept.system)),
+                version: version.used.clone().or_else(|| {
+                    concept
+                        .version
+                        .clone()
+                        .filter(|_| state.backend().supplied_with_request(&concept.system))
+                }),
                 display: in_display.clone(),
                 date: None,
                 include_abstract: None,
@@ -5780,7 +6014,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                     req_path,
                 ));
             }
-            let value = build_validate_response_async(
+            let mut value = build_validate_response_async(
                 state.backend(),
                 &ctx,
                 cs_resp,
@@ -5795,6 +6029,16 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 lenient_display_validation,
             )
             .await;
+            // `check-system-version` checks the version that was used and
+            // chooses none. The issue points at the version element when
+            // the code or the value set named a version.
+            if !answered_from_stored {
+                let named = caller_version.is_some()
+                    || vs_include_pin_for_system(&value_set.resource, &concept.system)
+                        .flatten()
+                        .is_some();
+                check_code_system_version(params, &mut value, &concept.system, named, req_path);
+            }
             return Ok(value);
         }
     }
@@ -5803,7 +6047,15 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     // valid as a whole, and each coding gets a note of its own, as for a
     // stored value set (`membership/membership-listed-excluded-codeableconcept`).
     if let (RequestPath::CodeableConcept, Some(cc)) = (req_path, cc_value.as_ref()) {
-        return Ok(inline_codeable_concept_miss(state, &ctx, cc, &vs_label).await);
+        return Ok(inline_codeable_concept_miss(
+            state,
+            &ctx,
+            params,
+            (!answered_from_stored).then_some(&value_set.resource),
+            cc,
+            &vs_label,
+        )
+        .await);
     }
 
     // Membership miss for every coding — echo the FIRST input coding (matching
@@ -5813,10 +6065,35 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         .map(|(s, c, d, _)| (s.clone(), c.clone(), d.clone()))
         .unwrap_or_else(|| (None, String::new(), None));
     let resolved_system = in_system.clone();
+    // The version the code comes with counts for a code that is not in the
+    // value set too (#4266).
+    let (caller_version, _) = attempt_versions.first().cloned().unwrap_or_default();
+    let (version_loc, system_loc) = version_locations(req_path, 0);
+    let version = match resolved_system.as_deref() {
+        Some(system) if !answered_from_stored => {
+            InlineVersion::of(
+                state.backend(),
+                &ctx,
+                params,
+                &value_set.resource,
+                system,
+                caller_version.as_deref(),
+                (&version_loc, &system_loc),
+            )
+            .await
+        }
+        _ => InlineVersion::default(),
+    };
 
     // Membership miss for every coding — emit the IG `not-in-vs` issue text.
-    // qualified code per IG convention: `system#code ('display')`.
-    let qualified = match (in_system.as_deref(), in_display.as_deref()) {
+    // qualified code per IG convention: `system#code ('display')`, with the
+    // version the code comes with: `system|version#code`.
+    let qualified_system = match (in_system.as_deref(), caller_version.as_deref()) {
+        (Some(s), Some(v)) if !v.contains(".x") && v != "x" => Some(format!("{s}|{v}")),
+        (Some(s), _) => Some(s.to_string()),
+        (None, _) => None,
+    };
+    let qualified = match (qualified_system.as_deref(), in_display.as_deref()) {
         (Some(s), Some(d)) => format!("{s}#{in_code} ('{d}')"),
         (Some(s), None) => format!("{s}#{in_code}"),
         (None, Some(d)) => format!("{in_code} ('{d}')"),
@@ -5870,7 +6147,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             value_set_version: None,
             system: Some(sys.to_string()),
             code: in_code.clone(),
-            version: None,
+            version: version.used.clone(),
             display: in_display.clone(),
             date: None,
             include_abstract: None,
@@ -5968,6 +6245,17 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         }
     }
 
+    // A version the code comes with that there is not, or that the value set
+    // does not take its codes from: reported beside the miss, which it is
+    // not the cause of (`version/coding-vbb-vsnn-unknown-code`).
+    let mut cs_version_lookup = cs_version_lookup;
+    let mut unknown_beside: Option<String> = None;
+    if let Some((more, caused_by, _)) = version.conflict {
+        issues.extend(more);
+        unknown_beside = caused_by;
+        cs_version_lookup = None;
+    }
+
     // The code is not in a stored expansion, and its code system is one the
     // request supplies: the code system is not unknown, so the answer is only
     // that the code is not in the value set.
@@ -6011,6 +6299,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         caused_by_unknown_system: None,
         concept_status: None,
         normalized_code: None,
+        unknown_system: unknown_beside,
     };
     let value = build_validate_response_async(
         state.backend(),
@@ -6107,10 +6396,15 @@ async fn in_reserved_code_space<B: TerminologyBackend>(
 /// named `vs_label` in messages, when no coding of the CodeableConcept `cc`
 /// is in it: the `TX_GENERAL_CC_ERROR_MESSAGE` error, then for each coding
 /// the error of its code system when that does not have the code, and a
-/// `this-code-not-in-vs` note.
+/// `this-code-not-in-vs` note. A version a coding comes with is checked as
+/// for a stored value set when the value set's own definition answered
+/// (`value_set`): one there is not is reported at the coding, beside the
+/// miss (`x-unknown-system`, #4266).
 async fn inline_codeable_concept_miss<B: TerminologyBackend>(
     state: &AppState<B>,
     ctx: &TenantContext,
+    params: &[Value],
+    value_set: Option<&Value>,
     cc: &Value,
     vs_label: &str,
 ) -> Value {
@@ -6124,18 +6418,48 @@ async fn inline_codeable_concept_miss<B: TerminologyBackend>(
         location: None,
         message_id: Some("TX_GENERAL_CC_ERROR_MESSAGE".into()),
     }];
+    let mut unknown_beside: Vec<String> = Vec::new();
     for input in &inputs {
         let Some((system, code)) = input.pair() else {
             continue;
         };
         let code_path = format!("{}.code", cc_coding_path(input.index));
+        let caller_version = cc["coding"][input.index]["version"]
+            .as_str()
+            .filter(|v| !v.is_empty());
+        let (version_loc, system_loc) =
+            version_locations(RequestPath::CodeableConcept, input.index);
+        let version = match value_set {
+            Some(value_set) => {
+                InlineVersion::of(
+                    state.backend(),
+                    ctx,
+                    params,
+                    value_set,
+                    system,
+                    caller_version,
+                    (&version_loc, &system_loc),
+                )
+                .await
+            }
+            None => InlineVersion::default(),
+        };
+        let (version_errors, version_notes, caused_by) = match version.conflict {
+            Some((issues, caused_by, _)) => {
+                let (errors, notes): (Vec<_>, Vec<_>) =
+                    issues.into_iter().partition(|i| i.severity == "error");
+                (errors, notes, caused_by)
+            }
+            None => (Vec::new(), Vec::new(), None),
+        };
+        unknown_beside.extend(caused_by);
         let request = ValidateCodeRequest {
             selected_value_set_id: None,
             url: None,
             value_set_version: None,
             system: Some(system.to_string()),
             code: code.to_string(),
-            version: None,
+            version: version.used.clone(),
             display: None,
             date: None,
             include_abstract: None,
@@ -6161,21 +6485,29 @@ async fn inline_codeable_concept_miss<B: TerminologyBackend>(
                     }),
             );
         }
+        issues.extend(version_errors);
+        let qualified = match caller_version {
+            Some(v) if !v.contains(".x") && v != "x" => format!("{system}|{v}#{code}"),
+            _ => format!("{system}#{code}"),
+        };
         issues.push(ValidationIssue {
             severity: "information".into(),
             fhir_code: "code-invalid".into(),
             tx_code: "this-code-not-in-vs".into(),
             text: format!(
-                "The provided code '{system}#{code}' was not found in the value set '{vs_label}'"
+                "The provided code '{qualified}' was not found in the value set '{vs_label}'"
             ),
             expression: Some(code_path.clone()),
             location: Some(code_path),
             message_id: Some("None_of_the_provided_codes_are_in_the_value_set_one".into()),
         });
+        issues.extend(version_notes);
     }
     // Codings with no system or no code.
     issues.extend(cc_problem_issues(&inputs, vs_label));
-    unvalidated_response(None, None, Some(cc), issues, &[])
+    unknown_beside.dedup();
+    let extra = unknown_system_params("x-unknown-system", &unknown_beside);
+    unvalidated_response(None, None, Some(cc), issues, &extra)
 }
 
 /// Core validate-code logic for `ValueSet/$validate-code`.
@@ -6304,6 +6636,7 @@ fn unresolved_import_response(params: &[Value], unresolved_vs_url: &str) -> Valu
             caused_by_unknown_system: None,
             concept_status: None,
             normalized_code: None,
+            unknown_system: None,
         },
         find_str_param(params, "code").as_deref(),
         find_str_param(params, "system").as_deref(),
@@ -6642,6 +6975,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 caused_by_unknown_system: None,
                 concept_status: None,
                 normalized_code: None,
+                unknown_system: None,
             },
             None,
             None,
@@ -8424,6 +8758,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 caused_by_unknown_system: None,
                 concept_status: None,
                 normalized_code: None,
+                unknown_system: None,
             },
             None,
             None,

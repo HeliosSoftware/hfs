@@ -72,6 +72,7 @@ pub fn validate_mimetypes_code(
             caused_by_unknown_system: None,
             concept_status: None,
             normalized_code: None,
+            unknown_system: None,
         });
     }
 
@@ -98,6 +99,7 @@ pub fn validate_mimetypes_code(
         caused_by_unknown_system: None,
         concept_status: None,
         normalized_code: None,
+        unknown_system: None,
     })
 }
 

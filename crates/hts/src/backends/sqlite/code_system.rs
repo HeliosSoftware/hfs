@@ -543,6 +543,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                             caused_by_unknown_system: caused_by,
                             concept_status: None,
                             normalized_code: None,
+                            unknown_system: None,
                         });
                     }
                     let text = format!(
@@ -567,6 +568,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                         caused_by_unknown_system: None,
                         concept_status: None,
                         normalized_code: None,
+                        unknown_system: None,
                     });
                 }
                 Err(e) => return Err(e),
@@ -638,6 +640,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                             caused_by_unknown_system: None,
                             concept_status: None,
                             normalized_code: None,
+                            unknown_system: None,
                         });
                     }
                     // UCUM essence stores atomic codes only; composed units like `mg`
@@ -684,6 +687,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                         caused_by_unknown_system: None,
                         concept_status: None,
                         normalized_code: None,
+                        unknown_system: None,
                     });
                 }
                 Err(e) => return Err(e),
@@ -751,6 +755,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 caused_by_unknown_system: None,
                 concept_status: None,
                 normalized_code,
+                unknown_system: None,
             })
         })
         .await

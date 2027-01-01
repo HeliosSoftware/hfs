@@ -295,6 +295,7 @@ pub(crate) fn finish_validate_code_response(
                         caused_by_unknown_system: None,
                         concept_status: None,
                         normalized_code: None,
+                        unknown_system: None,
                     });
                 }
             }
@@ -427,6 +428,7 @@ pub(crate) fn finish_validate_code_response(
                 caused_by_unknown_system: None,
                 concept_status: None,
                 normalized_code: None,
+                unknown_system: None,
             })
         }
         Some(concept) => {
@@ -473,6 +475,7 @@ pub(crate) fn finish_validate_code_response(
                     caused_by_unknown_system: None,
                     concept_status: None,
                     normalized_code: None,
+                    unknown_system: None,
                 });
             }
             // Inactive: the IG fixtures expect a warning-severity
@@ -600,6 +603,7 @@ pub(crate) fn finish_validate_code_response(
                 caused_by_unknown_system: None,
                 concept_status: None,
                 normalized_code: normalized_code.map(|s| s.to_string()),
+                unknown_system: None,
             })
         }
     }
@@ -901,6 +905,70 @@ pub(crate) fn vs_pins_to_check(
             .collect();
     }
     if found { Vec::new() } else { versions }
+}
+
+/// `true` when the includes of `compose` that pin one of `versions` of
+/// `system_url` all list the codes they take, and none of them lists `code`.
+/// Whatever those versions hold, such an include does not select the code,
+/// so the unknown versions are not why it is not in the value set
+/// (`validation/validation-include-unknown-twice-bad`). `false` when the
+/// compose cannot be read, or an include of those versions filters, takes
+/// all of the code system or imports a value set.
+pub(crate) fn unknown_pins_list_other_codes(
+    compose: &serde_json::Value,
+    system_url: &str,
+    versions: &[String],
+    code: &str,
+) -> bool {
+    let Some(includes) = compose.get("include").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let mut pinned = includes
+        .iter()
+        .filter(|inc| inc.get("system").and_then(|v| v.as_str()) == Some(system_url))
+        .filter(|inc| {
+            inc.get("version")
+                .and_then(|v| v.as_str())
+                .is_some_and(|version| versions.iter().any(|v| v == version))
+        })
+        .peekable();
+    if pinned.peek().is_none() {
+        // The pins come from a value set it imports.
+        return false;
+    }
+    pinned.all(|inc| {
+        let lists_only = inc.get("filter").is_none()
+            && inc.get("valueSet").is_none()
+            && inc.get("concept").and_then(|c| c.as_array()).is_some();
+        lists_only
+            && !inc["concept"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c.get("code").and_then(|v| v.as_str()) == Some(code))
+    })
+}
+
+/// Report the pins of [`unknown_pins_list_other_codes`] on the answer for a
+/// code that is not in the value set: `UNKNOWN_CODESYSTEM_VERSION`, once for
+/// each version, after the issues of the miss, and `x-unknown-system` in
+/// place of `x-caused-by-unknown-system`. No code system version was used for
+/// those clauses, so the answer names none.
+pub(crate) fn report_unknown_pins_beside(
+    response: &mut crate::types::ValidateCodeResponse,
+    (issues, caused_by, _): VersionConflict,
+) {
+    response.issues.extend(issues);
+    response.unknown_system = caused_by;
+    response.cs_version = None;
+    let mut texts: Vec<&str> = response
+        .issues
+        .iter()
+        .filter(|i| i.severity == "error")
+        .map(|i| i.text.as_str())
+        .collect();
+    texts.sort_unstable();
+    response.message = Some(texts.join("; "));
 }
 
 /// The answer when the value set pins a version of `system_url` that is not

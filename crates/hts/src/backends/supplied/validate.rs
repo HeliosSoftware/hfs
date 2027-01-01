@@ -24,7 +24,8 @@ use super::compose::{Code, Evaluation, Scope, Selection, in_force};
 use super::overlay::Overlay;
 use super::{REFERENCE_WORK, UrlState};
 use crate::backends::validate_answer::{
-    cs_version_mismatch, finish_validate_code_response, include_pins_version, unknown_vs_pins,
+    cs_version_mismatch, finish_validate_code_response, include_pins_version,
+    report_unknown_pins_beside, unknown_pins_list_other_codes, unknown_vs_pins,
     vs_all_pinned_include_versions, vs_pins_to_check,
 };
 use crate::backends::{code_case, forget_not_active_rule, unknown_code_issue};
@@ -687,6 +688,8 @@ impl<B: TerminologyBackend> Overlay<B> {
             ),
             _ => ("Coding.version", "Coding.system"),
         };
+        // Unknown pins reported beside a miss (`report_unknown_pins_beside`).
+        let mut pins_beside = None;
         if let Some(facts) = &facts {
             let conflict = match req.version.as_deref() {
                 Some(version) => cs_version_mismatch(
@@ -705,12 +708,29 @@ impl<B: TerminologyBackend> Overlay<B> {
                         &members.unknown_pins,
                         found.is_some(),
                     );
+                    let pinned_versions = pins.clone();
                     let conflict = if pins.is_empty() {
                         None
                     } else {
                         unknown_vs_pins(&facts.versions().await?, facts.system, pins, system_loc)
                     };
+                    // Includes of the unknown versions that list other codes
+                    // only: the code is not in the value set, and the pins are
+                    // reported beside the miss.
+                    let beside = found.is_none()
+                        && conflict.as_ref().is_some_and(|_| {
+                            unknown_pins_list_other_codes(
+                                &requested.value_set["compose"],
+                                facts.system,
+                                &pinned_versions,
+                                code,
+                            )
+                        });
                     match conflict {
+                        Some(pins) if beside => {
+                            pins_beside = Some(pins);
+                            None
+                        }
                         Some((mut issues, caused_by, echo)) => {
                             if found.is_none() && !facts.has(code).await? {
                                 issues.insert(
@@ -836,6 +856,9 @@ impl<B: TerminologyBackend> Overlay<B> {
         )?;
         if inactive_in_cs && !left_out_as_inactive {
             forget_not_active_rule(&mut response);
+        }
+        if let Some(pins) = pins_beside {
+            report_unknown_pins_beside(&mut response, pins);
         }
         if unchecked_display {
             response.display = echo_display;

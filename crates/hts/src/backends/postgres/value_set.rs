@@ -1592,6 +1592,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     caused_by_unknown_system: None,
                     concept_status: None,
                     normalized_code: None,
+                    unknown_system: None,
                 });
             }
         }
@@ -1705,6 +1706,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             _ => ("Coding.version", "Coding.system"),
         };
         let vs_version_for_mismatch = selected_vs_version.clone();
+        // Unknown pins reported beside a miss (`report_unknown_pins_beside`).
+        let mut pins_beside: Option<VersionConflict> = None;
         let mismatch = if let Some(system) = req.system.as_deref() {
             // Short-circuit when the system itself isn't loaded — caller-facing
             // unknown-system messaging is handled elsewhere.
@@ -1728,7 +1731,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             } else if req.version.is_none() {
                 // Caller supplied no version → check whether the VS include
                 // pins a version that doesn't exist in the DB.
-                detect_vs_pin_unknown(
+                match detect_vs_pin_unknown(
                     &client,
                     system,
                     &req.code,
@@ -1738,6 +1741,14 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     system_loc,
                 )
                 .await
+                {
+                    Some((pins, true)) => {
+                        pins_beside = Some(pins);
+                        None
+                    }
+                    Some((conflict, false)) => Some(conflict),
+                    None => None,
+                }
             } else {
                 None
             }
@@ -1812,6 +1823,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 caused_by_unknown_system: caused_by,
                 concept_status: None,
                 normalized_code: None,
+                unknown_system: None,
             });
         }
 
@@ -1990,6 +2002,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         )?;
         if inactive_in_cs && !left_out_as_inactive {
             crate::backends::forget_not_active_rule(&mut response);
+        }
+        if let Some(pins) = pins_beside {
+            report_unknown_pins_beside(&mut response, pins);
         }
         // A display the caller supplied is not echoed for a code that is not
         // in the value set: it has not been checked.
@@ -5759,14 +5774,25 @@ async fn detect_vs_pin_unknown(
     unknown_pins: &[String],
     found: bool,
     system_loc: &str,
-) -> Option<VersionConflict> {
+) -> Option<(VersionConflict, bool)> {
     let versions = vs_pins_to_check(system_url, compose_json, unknown_pins, found);
     if versions.is_empty() {
         return None;
     }
     let candidates = cs_versions_by_precedence(client, system_url).await?;
+    // Includes of the unknown versions that list other codes only: the code
+    // is not in the value set, and the pins are reported beside the miss.
+    let beside = !found
+        && compose_json
+            .and_then(|cj| serde_json::from_str::<serde_json::Value>(cj).ok())
+            .is_some_and(|compose| {
+                unknown_pins_list_other_codes(&compose, system_url, &versions, code)
+            });
     let (mut issues, caused_by, echo_version) =
         unknown_vs_pins(&candidates, system_url, versions, system_loc)?;
+    if beside {
+        return Some(((issues, caused_by, echo_version), true));
+    }
     if !found && !is_code_in_cs(client, system_url, code).await {
         issues.insert(
             0,
@@ -5778,7 +5804,7 @@ async fn detect_vs_pin_unknown(
             ),
         );
     }
-    Some((issues, caused_by, echo_version))
+    Some(((issues, caused_by, echo_version), false))
 }
 
 // ── Response builder ──────────────────────────────────────────────────────────

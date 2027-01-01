@@ -1230,7 +1230,17 @@ the server's default (the newest release it has).
   version was validated against; a code the code system does not have at all
   is reported as `Unknown_Code_in_Version` as well. The same holds when the
   clause is in an imported value set. (`$expand` of such a value set is still
-  refused.)
+  refused.) When every clause that pins the unknown version lists the codes it
+  takes, and none lists the code, the version is not why the code is not in
+  the value set: the answer is the miss (`not-in-vs`, and
+  `Unknown_Code_in_Version` for a code the code system does not have), with
+  `UNKNOWN_CODESYSTEM_VERSION` beside it and `x-unknown-system` in place of
+  `x-caused-by-unknown-system`.
+- A value set sent inline (`valueSet`, or one found as a `tx-resource`) is
+  validated under these rules too (#4266). A code whose version there is not
+  gets `UNKNOWN_CODESYSTEM_VERSION` and `x-caused-by-unknown-system` when the
+  value set has the code, and the same issues beside the miss, with
+  `x-unknown-system`, when it does not.
 - An `exclude` that names a version takes its codes out of that version only.
   A value set that includes versions 1.0.0 and 1.2.0 of a code system and
   excludes a code in 1.0.0 still has that code in 1.2.0.

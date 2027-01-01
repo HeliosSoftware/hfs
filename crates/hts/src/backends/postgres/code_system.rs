@@ -468,6 +468,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                         caused_by_unknown_system: None,
                         concept_status: None,
                         normalized_code: None,
+                        unknown_system: None,
                     });
                 }
                 // URL exists at some version; fall through to the version-mismatch
@@ -533,6 +534,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                     caused_by_unknown_system: caused_by,
                     concept_status: None,
                     normalized_code: None,
+                    unknown_system: None,
                 });
             }
         }
@@ -653,6 +655,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                         caused_by_unknown_system: None,
                         concept_status: None,
                         normalized_code: None,
+                        unknown_system: None,
                     });
                 }
 
@@ -696,6 +699,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                     caused_by_unknown_system: None,
                     concept_status: None,
                     normalized_code: None,
+                    unknown_system: None,
                 });
             }
         };
@@ -823,6 +827,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             caused_by_unknown_system: None,
             concept_status: None,
             normalized_code,
+            unknown_system: None,
         })
     }
 

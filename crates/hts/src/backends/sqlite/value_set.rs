@@ -2088,6 +2088,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         caused_by_unknown_system: None,
                         concept_status: None,
                         normalized_code: None,
+                        unknown_system: None,
                     });
                 }
             }
@@ -2221,6 +2222,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // Also fires when the caller supplies no version but the VS pins
             // a version that doesn't exist in the DB.
             let vs_version_for_mismatch = selected_vs_version.clone();
+            // Unknown pins reported beside a miss (`report_unknown_pins_beside`).
+            let mut pins_beside: Option<VersionConflict> = None;
             let mismatch = if let (Some(req_ver), Some(system)) =
                 (req.version.as_deref(), effective_system.as_deref())
             {
@@ -2236,7 +2239,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             } else if let Some(system) = effective_system.as_deref() {
                 // Caller supplied no version → check whether the VS include
                 // pins a version that doesn't exist in the DB.
-                detect_vs_pin_unknown(
+                match detect_vs_pin_unknown(
                     &conn,
                     system,
                     &req.code,
@@ -2244,7 +2247,14 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     &unknown_cs_versions,
                     found.is_some(),
                     system_loc,
-                )
+                ) {
+                    Some((pins, true)) => {
+                        pins_beside = Some(pins);
+                        None
+                    }
+                    Some((conflict, false)) => Some(conflict),
+                    None => None,
+                }
             } else {
                 None
             };
@@ -2269,6 +2279,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     caused_by_unknown_system: caused_by,
                     concept_status: None,
                     normalized_code: None,
+                    unknown_system: None,
                 });
             }
 
@@ -2462,6 +2473,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             )?;
             if inactive_in_cs && !left_out_as_inactive {
                 crate::backends::forget_not_active_rule(&mut response);
+            }
+            if let Some(pins) = pins_beside {
+                report_unknown_pins_beside(&mut response, pins);
             }
             if unchecked_display {
                 response.display = echo_display_lookup;
@@ -8887,14 +8901,25 @@ fn detect_vs_pin_unknown(
     unknown_pins: &[String],
     found: bool,
     system_loc: &str,
-) -> Option<VersionConflict> {
+) -> Option<(VersionConflict, bool)> {
     let versions = vs_pins_to_check(system_url, compose_json, unknown_pins, found);
     if versions.is_empty() {
         return None;
     }
     let candidates = cs_versions_by_precedence(conn, system_url)?;
+    // Includes of the unknown versions that list other codes only: the code
+    // is not in the value set, and the pins are reported beside the miss.
+    let beside = !found
+        && compose_json
+            .and_then(|cj| serde_json::from_str::<serde_json::Value>(cj).ok())
+            .is_some_and(|compose| {
+                unknown_pins_list_other_codes(&compose, system_url, &versions, code)
+            });
     let (mut issues, caused_by, echo_version) =
         unknown_vs_pins(&candidates, system_url, versions, system_loc)?;
+    if beside {
+        return Some(((issues, caused_by, echo_version), true));
+    }
     if !found && !is_code_in_cs(conn, system_url, code) {
         issues.insert(
             0,
@@ -8906,7 +8931,7 @@ fn detect_vs_pin_unknown(
             ),
         );
     }
-    Some((issues, caused_by, echo_version))
+    Some(((issues, caused_by, echo_version), false))
 }
 
 fn is_concept_inactive(

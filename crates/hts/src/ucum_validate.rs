@@ -34,6 +34,7 @@ pub fn composed_code_success(code: &str, cs_version: Option<String>) -> Validate
         caused_by_unknown_system: None,
         concept_status: None,
         normalized_code: None,
+        unknown_system: None,
     }
 }
 

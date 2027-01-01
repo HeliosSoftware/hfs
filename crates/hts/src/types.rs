@@ -257,6 +257,12 @@ pub struct ValidateCodeResponse {
     /// describes which input differed and what the canonical form is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normalized_code: Option<String>,
+    /// A code system, as `url|version`, that the answer reports as not known
+    /// but that is not why `result` is false: emitted as `x-unknown-system`.
+    /// A value set that pins a version nobody has, in includes that list
+    /// codes other than this one, says nothing about the code (#4354).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_system: Option<String>,
 }
 
 // ─── $subsumes ────────────────────────────────────────────────────────────────
