@@ -562,8 +562,7 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
         if let Some(base_key) = key.strip_prefix('_')
             && !base_key.is_empty()
         {
-            let has_value = obj.contains_key(base_key);
-            handle_sidecar(ctx, set, &mut multi_choice, key, base_key, value, has_value);
+            handle_sidecar(ctx, set, &mut multi_choice, key, base_key, value, obj);
         } else {
             eval_element(ctx, set, &mut multi_choice, key, value, obj);
         }
@@ -922,8 +921,10 @@ fn eval_element(
 }
 
 /// What a primitive's Element part requires lives in its `_key` sidecar,
-/// which [`handle_sidecar`] judges only when it is present. With the value
-/// present and no sidecar, report each required name under `_key`.
+/// which [`handle_sidecar`] judges only when it is present and non-null.
+/// With the value present and no sidecar — or a JSON `null` sidecar — report
+/// each required name under `_key`. A present array sidecar is judged per
+/// item there, including indices whose entry is missing or `null` (#4038).
 ///
 /// Most elements have no Element part, so the sidecar key is only built once
 /// some layer's part requires something.
@@ -933,30 +934,43 @@ fn report_element_part_required(
     key: &str,
     parent: &serde_json::Map<String, Value>,
 ) {
-    let mut missing: Vec<&str> = Vec::new();
-    for part in elset.schemas().filter_map(|s| s.element_part.as_ref()) {
-        for name in part.required.iter().flatten() {
-            if !missing.contains(&name.as_str()) {
-                missing.push(name);
-            }
-        }
-    }
+    let missing = element_part_required_names(elset);
     if missing.is_empty() {
         return;
     }
     let sidecar_key = format!("_{key}");
-    if parent.contains_key(&sidecar_key) {
+    // A `null` sidecar is the same as an absent one (#4038).
+    if parent
+        .get(&sidecar_key)
+        .is_some_and(|sidecar| !sidecar.is_null())
+    {
         return;
     }
     ctx.path.pop();
     ctx.path.push_key(&sidecar_key);
-    for name in missing {
+    report_required_names(ctx, &missing);
+    ctx.path.pop();
+    ctx.path.push_key(key);
+}
+
+fn element_part_required_names(elset: &SchemaSet) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for part in elset.schemas().filter_map(|s| s.element_part.as_ref()) {
+        for name in part.required.iter().flatten() {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn report_required_names(ctx: &mut WalkCtx<'_>, names: &[&str]) {
+    for name in names {
         ctx.path.push_key(name);
         ctx.error(ErrorKind::Required, errors::msg_required(name));
         ctx.path.pop();
     }
-    ctx.path.pop();
-    ctx.path.push_key(key);
 }
 
 /// Warn when an extension item is used outside its declared context (#615).
@@ -1028,7 +1042,7 @@ fn check_extension_context(ctx: &mut WalkCtx<'_>, items: &[Value]) {
 /// `null` gaps allowed) validates against the resolver's `Element` schema
 /// together with every layer's [`FhirSchema::element_part`] for `foo`.
 ///
-/// `has_value` says whether `foo` itself is in the data. When it is not, the
+/// `parent` is the object holding both keys. When it has no `foo`, the
 /// sidecar is the whole element and an array's `min`/`max` use
 /// [`primitive_array_count`], since the value array's own cardinality check
 /// never runs. When the value is present, [`eval_element`] already counted
@@ -1043,7 +1057,7 @@ fn handle_sidecar(
     key: &str,
     base_key: &str,
     value: &Value,
-    has_value: bool,
+    parent: &serde_json::Map<String, Value>,
 ) {
     // Collect the base element's sub-set. Choice bookkeeping goes into a
     // scratch map first: a stray sidecar is not a branch occurrence.
@@ -1060,6 +1074,8 @@ fn handle_sidecar(
     if report_if_empty(ctx, value) {
         return;
     }
+
+    let has_value = parent.contains_key(base_key);
 
     // The value key is absent and the sidecar carries an Element: this is
     // the branch. Record it in `multi_choice` so a second branch is reported.
@@ -1113,12 +1129,23 @@ fn handle_sidecar(
 
     match value {
         Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                if item.is_null() {
-                    continue;
-                }
+            // Walk both arrays: a value whose sidecar entry is `null` or
+            // missing lacks whatever the Element part requires (#4038). A
+            // position with neither a value nor an entry is not an element.
+            let required = element_part_required_names(&base_elset);
+            let values = parent
+                .get(base_key)
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            for index in 0..items.len().max(values.len()) {
                 ctx.path.push_index(index);
-                validate_node(ctx, &element_set, item);
+                match items.get(index).filter(|item| !item.is_null()) {
+                    Some(item) => validate_node(ctx, &element_set, item),
+                    None if values.get(index).is_some_and(|value| !value.is_null()) => {
+                        report_required_names(ctx, &required);
+                    }
+                    None => {}
+                }
                 ctx.path.pop();
             }
         }
