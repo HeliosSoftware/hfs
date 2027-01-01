@@ -25,7 +25,7 @@ use crate::search::extractor::ExtractedValue;
 use crate::search::reindex::{ReindexPageStats, ReindexSource, ReindexTarget, ResourcePage};
 use crate::search::reindex_prepare::{PrepareEnv, extract_range, tokio_multi_thread_runtime};
 use crate::search::{
-    DateEnd, FhirDateValue, SearchParameterExtractor, StorageResolution, indexed_end,
+    DateEnd, FhirDateValue, IndexState, SearchParameterExtractor, StorageResolution, indexed_end,
 };
 use crate::tenant::{Operation, TenantContext};
 use crate::types::{DatePrecision, StoredResource, merge_update_meta};
@@ -3032,6 +3032,17 @@ impl ReindexTarget for ElasticsearchBackend {
     /// for a writer that answers `false` (#2278).
     fn page_write_replaces_all_entries(&self) -> bool {
         false
+    }
+
+    /// The index's UUIDs and the write numbers of its shards.
+    async fn index_state(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+    ) -> StorageResult<Option<IndexState>> {
+        schema::index_state(self, tenant.tenant_id().as_str(), resource_type)
+            .await
+            .map(Some)
     }
 
     /// Removes only stale `contained[]` documents for live `resources` during a

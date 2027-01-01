@@ -31,9 +31,13 @@ set in one process:
   added independently while it ran remain pending. The next generation starts
   only after the cancelled task has stopped writing.
 
-The state and job records are process-local. A restart loses pending automatic
-work. Separate HFS processes do not coordinate with each other. Operators must
-run `$reindex` after a restart or suspected cross-process race.
+The coordination state and job records are process-local. The work itself
+survives a restart: each manifest keeps an `index_pending` marker until its
+rebuild finishes (#1125), and startup runs the marked rebuilds again, continuing
+an interrupted one from its checkpoint (#4342). An S3 job store keeps neither, so
+there operators must run `$reindex` after a restart. Separate HFS processes do not
+coordinate with each other (#4032); run `$reindex` after a suspected
+cross-process race.
 
 The implementation retains full-type scans. A finite burst can cause one
 active scan and one accumulated follow-up scan. The project evaluated using

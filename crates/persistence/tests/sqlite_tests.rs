@@ -21,6 +21,9 @@ mod updated_since;
 #[path = "reindex/clear_interrupted.rs"]
 mod clear_interrupted;
 
+#[path = "reindex/resume_interrupted.rs"]
+mod resume_interrupted;
+
 /// The backend-agnostic suite for quantity `Range` targets (#2602).
 #[path = "search/quantity_range_suite.rs"]
 mod quantity_range_suite;
@@ -6019,6 +6022,27 @@ async fn test_bulk_submit_marked_manifest_is_listed_until_cleared() {
     .await;
 }
 
+/// See `index_pending_contract::publication_records_the_owed_rebuild` (#4342).
+#[tokio::test]
+async fn test_bulk_submit_publication_records_the_owed_rebuild() {
+    index_pending_contract::publication_records_the_owed_rebuild(
+        &create_backend(),
+        &create_tenant("submit-publication-owes"),
+        false,
+    )
+    .await;
+}
+
+/// See `index_pending_contract::a_marker_without_types_is_cleared_unless_something_was_stored` (#4342).
+#[tokio::test]
+async fn test_bulk_submit_a_marker_without_types_is_cleared_unless_something_was_stored() {
+    index_pending_contract::a_marker_without_types_is_cleared_unless_something_was_stored(
+        &create_backend(),
+        &create_tenant("submit-no-types"),
+    )
+    .await;
+}
+
 /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
 #[tokio::test]
 async fn test_bulk_submit_finished_rebuild_clears_the_marker() {
@@ -6028,6 +6052,76 @@ async fn test_bulk_submit_finished_rebuild_clears_the_marker() {
         backend,
         registries,
         &create_tenant("submit-index-pending-ledger"),
+    )
+    .await;
+}
+
+/// See `index_pending_contract::checkpoint_is_owned_isolated_and_invalidated` (#4342).
+#[tokio::test]
+async fn test_bulk_submit_checkpoint_is_owned_isolated_and_invalidated() {
+    index_pending_contract::checkpoint_is_owned_isolated_and_invalidated(
+        &create_backend(),
+        &create_tenant("submit-checkpoint"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sqlite_reindex_checkpoint_resumes_an_interrupted_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_interrupted_rebuild_resumes(backend, registries).await;
+}
+
+#[tokio::test]
+async fn sqlite_reindex_checkpoint_survives_another_pending_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_another_pending_manifest_keeps_the_progress(backend, registries)
+        .await;
+}
+
+#[tokio::test]
+async fn sqlite_reindex_restart_repeats_only_the_manifests_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_a_restart_repeats_only_the_manifests_under_way(backend, registries)
+        .await;
+}
+
+#[tokio::test]
+async fn sqlite_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_finished_rebuild_is_not_repeated(backend, registries).await;
+}
+
+#[tokio::test]
+async fn sqlite_a_start_forces_the_statistics_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_a_start_forces_the_statistics_once(backend, registries).await;
+}
+
+#[tokio::test]
+async fn sqlite_expired_submission_waits_for_its_owed_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = create_file_backend(&dir);
+    resume_interrupted::assert_an_expired_submission_waits_for_its_rebuild(&backend).await;
+}
+
+#[tokio::test]
+async fn sqlite_reindex_checkpoint_invalidated_while_counting_is_not_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_a_checkpoint_invalidated_while_counting_is_not_resumed(
+        backend, registries,
     )
     .await;
 }

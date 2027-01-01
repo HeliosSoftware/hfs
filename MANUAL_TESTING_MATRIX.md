@@ -688,6 +688,25 @@ which mode ran. The rest describes the default.
    - `deferred reindex coordinator closed…; run $reindex manually`
 
 5. **Record the rebuild's elapsed time** separately from the ingest time (§14).
+6. **Check that a hard stop does not restart the rebuild from 0 %** (#4342). Not for S3,
+   which records no pending rebuild. Only a rebuild that walks whole types has progress to
+   continue: use a manifest above `HFS_BULK_SUBMIT_REINDEX_IDS_MAX` (default 50,000), or
+   start the server with that variable set to `0`.
+
+   1. While the banner shows a rebuild well under way, note its percentage and
+      `kill -9` the `hfs` process you started.
+   2. Start the server again with the same command, build and data. The log must carry
+      `resuming search-index rebuilds left outstanding by an earlier run` and
+      `search index rebuild resuming from checkpoint`, with `processed` above 0.
+   3. The banner must continue from about the noted percentage. When the rebuild finishes,
+      repeat steps 3 and 4: the totals must be as complete as without the stop.
+   4. `kill -9` the server once more, now that the rebuild is done, and start it. The log
+      must **not** carry `resuming search-index rebuilds`.
+
+   `search index rebuild checkpoint discarded; starting over` is a failure here unless its
+   `reason` names something you changed between the two starts, such as the server build
+   or the search parameters. `kill -9` does not reproduce a power loss: the operating
+   system still writes what the process had handed to it.
 
 A rebuild that ends `failed`, or `completed` with a non-zero `errorCount`, fails T3
 for this row; keep the `$reindex-status` output. Running `POST $HFS/$reindex` by hand

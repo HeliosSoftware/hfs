@@ -94,6 +94,7 @@ use crate::core::bulk_submit_worker::{
 use crate::core::storage::ResourceStorage;
 use crate::core::{ActivityCell, DailyResourceCount, ResourceCountDelta, SofRunner, TenantRecord};
 use crate::error::{BackendError, StorageResult};
+use crate::search::reindex_checkpoint::{CheckpointProgress, ReindexCheckpoint};
 use crate::tenant::TenantContext;
 use crate::types::StoredResource;
 
@@ -1049,11 +1050,12 @@ impl SubmitWorkerStorage for CompositeSubmitJobs {
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError> {
         // The worker calls `sync_ingested` itself, as an explicit step before
         // the receipt is built (#1007) — nothing left to do here but delegate.
         self.primary
-            .publish_manifest_artifacts(lease, files, terminal)
+            .publish_manifest_artifacts(lease, files, terminal, index_pending)
             .await
     }
 
@@ -1250,6 +1252,47 @@ impl SubmitWorkerStorage for CompositeSubmitJobs {
         limit: u32,
     ) -> StorageResult<Vec<PendingReindex>> {
         self.primary.list_manifests_awaiting_reindex(limit).await
+    }
+
+    async fn load_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        self.primary.load_reindex_checkpoint(tenant).await
+    }
+
+    async fn begin_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
+    ) -> StorageResult<bool> {
+        self.primary
+            .begin_reindex_checkpoint(tenant, checkpoint, continues)
+            .await
+    }
+
+    async fn save_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        self.primary
+            .save_reindex_checkpoint(tenant, run_id, progress)
+            .await
+    }
+
+    async fn clear_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+    ) -> StorageResult<()> {
+        self.primary.clear_reindex_checkpoint(tenant, run_id).await
+    }
+
+    async fn clear_orphaned_reindex_checkpoints(&self) -> StorageResult<u64> {
+        self.primary.clear_orphaned_reindex_checkpoints().await
     }
 }
 
@@ -1557,6 +1600,18 @@ mod tests {
         assert!(jobs.supports_type_counts());
         // And the provenance of those counts (#1850).
         assert_eq!(jobs.type_count_basis(), sqlite.type_count_basis());
+    }
+
+    /// #4342: the rebuild checkpoint is the primary's, so every checkpoint call
+    /// must reach the SQLite row rather than the trait's no-op defaults.
+    #[tokio::test]
+    async fn the_reindex_checkpoint_is_forwarded_to_the_primary() {
+        let (sqlite, jobs, _events) = harness(HashSet::new());
+        crate::search::reindex_checkpoint::test_support::assert_checkpoint_calls_reach(
+            &jobs,
+            sqlite.as_ref(),
+        )
+        .await;
     }
 
     /// #1672: the submit-jobs wrapper forwards `discover_tenants` to the
@@ -2538,5 +2593,17 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        // #4342: the worker has the publication write it.
+        jobs.publish_manifest_artifacts(
+            &lease,
+            &[],
+            ManifestPublicationStatus::Completed,
+            Some(&[]),
+        )
+        .await
+        .unwrap();
+        let direct = sqlite.list_manifests_awaiting_reindex(10).await.unwrap();
+        assert_eq!(direct.len(), 1, "the publication reaches it too");
     }
 }
