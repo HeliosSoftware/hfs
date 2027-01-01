@@ -227,9 +227,10 @@ jobs:
         env:
           ZIG_VERSION: 0.15.1
           ZIG_SHA256: c61c5da6edeea14ca51ecd5e4520c6f4189ef5250383db33d01848293bfafe05
-          # 0.24.1 or newer: 0.20.1 passes rustc's `--fix-cortex-a53-843419`
-          # on to zig, which rejects it ("unsupported linker arg").
-          CARGO_ZIGBUILD_VERSION: 0.24.1
+          # 0.25.0 or newer: Rust 1.101 passes `-mfix-cortex-a53-843419`,
+          # which zig rejects ("Unknown Clang option") and older versions
+          # do not filter out.
+          CARGO_ZIGBUILD_VERSION: 0.25.1
         run: |
           set -euo pipefail
           dir="$RUNNER_TOOL_CACHE/zig-$ZIG_VERSION"
@@ -257,9 +258,9 @@ jobs:
         if: matrix.os == 'Linux-ARM64'
         env:
           PYO3_CROSS_PYTHON_VERSION: "3.12"
-          # 1.16.0, not pysof's locked 1.10.1: that one's bundled
-          # cargo-zigbuild (0.20.1) hits the same rejected linker flag.
-          MATURIN_VERSION: 1.16.0
+          # 1.17.0 or newer, not pysof's locked 1.10.1: maturin bundles its
+          # own cargo-zigbuild, which must also be 0.25.0 or newer.
+          MATURIN_VERSION: 1.17.1
         run: |
           set -euo pipefail
           cargo zigbuild --workspace --all-features --release --target ${{ matrix.target }}.2.28
