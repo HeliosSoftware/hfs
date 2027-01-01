@@ -485,6 +485,19 @@ enum SpannedPostfix {
 }
 
 /// Helper function to remove backticks from identifiers if present
+/// Whether `time` (the digits of a time literal after `@T`, such as `25:00`
+/// or `14:60:00.5`) names an hour above 23, or a minute or second above 59.
+fn time_out_of_range(time: &str) -> bool {
+    let mut parts = time.split(':');
+    let hour = parts.next().and_then(|h| h.parse::<u32>().ok());
+    let minute = parts.next().and_then(|m| m.parse::<u32>().ok());
+    let second = parts
+        .next()
+        .and_then(|s| s.split('.').next())
+        .and_then(|s| s.parse::<u32>().ok());
+    hour.is_some_and(|h| h > 23) || minute.is_some_and(|m| m > 59) || second.is_some_and(|s| s > 59)
+}
+
 fn clean_backtick_identifier(id: &str) -> String {
     if id.starts_with('`') && id.ends_with('`') && id.len() >= 3 {
         id[1..id.len() - 1].to_string()
@@ -1022,10 +1035,17 @@ pub fn parser<'src>()
                     span,
                     "Time literal cannot have a timezone offset",
                 ))
+            } else if let Some(time) = helios_fhir::PrecisionTime::parse(&time_str) {
+                Ok(Literal::Time(time))
+            } else if time_out_of_range(&time_str) {
+                // A well-formed time that does not exist (@T25:00, @T14:60)
+                // is empty, not an error.
+                Ok(Literal::Null)
             } else {
-                helios_fhir::PrecisionTime::parse(&time_str)
-                    .ok_or_else(|| Rich::custom(span, format!("Invalid time format: {}", time_str)))
-                    .map(Literal::Time)
+                Err(Rich::custom(
+                    span,
+                    format!("Invalid time format: {}", time_str),
+                ))
             }
         });
 
@@ -1788,10 +1808,17 @@ pub fn spanned_parser<'src>()
                     span,
                     "Time literal cannot have a timezone offset",
                 ))
+            } else if let Some(time) = helios_fhir::PrecisionTime::parse(&time_str) {
+                Ok(Literal::Time(time))
+            } else if time_out_of_range(&time_str) {
+                // A well-formed time that does not exist (@T25:00, @T14:60)
+                // is empty, not an error.
+                Ok(Literal::Null)
             } else {
-                helios_fhir::PrecisionTime::parse(&time_str)
-                    .ok_or_else(|| Rich::custom(span, format!("Invalid time format: {}", time_str)))
-                    .map(Literal::Time)
+                Err(Rich::custom(
+                    span,
+                    format!("Invalid time format: {}", time_str),
+                ))
             }
         });
 
