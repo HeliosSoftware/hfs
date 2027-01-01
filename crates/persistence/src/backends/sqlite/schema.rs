@@ -318,6 +318,7 @@ pub fn initialize_schema(conn: &Connection) -> StorageResult<()> {
     // self-heals such databases and is a no-op for correctly-migrated ones.
     ensure_tenants_table(conn)?;
     ensure_search_index_dirty_table(conn)?;
+    ensure_search_reindex_checkpoints_table(conn)?;
     scrub_finished_manifest_fetch_secrets(conn)?;
 
     // Self-heal after a bulk index rebuild that never finished (see
@@ -375,6 +376,25 @@ fn ensure_tenants_table(conn: &Connection) -> StorageResult<()> {
     )
     .map_err(|e| migration_err(format!("ensure tenants table: {e}")))?;
     Ok(())
+}
+
+/// Idempotently ensures the table that holds how far each tenant's automatic
+/// search-index rebuild got (#4342): one row per tenant, `scope` and `progress`
+/// as JSON (see [`crate::search::reindex_checkpoint`]).
+///
+/// Ensured on every startup instead of by a migration: the rows only save work,
+/// so they do not justify a `SCHEMA_VERSION` bump, which would stop an earlier
+/// build from opening the database.
+fn ensure_search_reindex_checkpoints_table(conn: &Connection) -> StorageResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS search_reindex_checkpoints (
+             tenant_id TEXT PRIMARY KEY,
+             run_id TEXT NOT NULL,
+             scope TEXT NOT NULL,
+             progress TEXT NOT NULL
+         );",
+    )
+    .map_err(|e| migration_err(format!("ensure search_reindex_checkpoints table: {e}")))
 }
 
 /// Idempotently ensures the append-only `search_index_dirty` ledger table

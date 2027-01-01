@@ -385,7 +385,11 @@ pub(crate) async fn applicable_global_supplements<B: TerminologyBackend>(
         .filter(|info| match info.usable() {
             Ok(()) => true,
             Err(reason) => {
-                warn_unusable_once(info, &reason);
+                // One that came with the request is not the operator's, and
+                // would use up what the log remembers.
+                if !backend.supplied_with_request(info.supplement_url()) {
+                    warn_unusable_once(info, &reason);
+                }
                 false
             }
         })

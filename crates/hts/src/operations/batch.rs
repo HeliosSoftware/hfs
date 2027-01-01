@@ -307,11 +307,12 @@ async fn dispatch_entry<B: TerminologyBackend>(
     match url {
         "CodeSystem/$validate-code" => {
             inject_accept_language(headers, &mut params);
-            process_validate_code(state, params).await
+            super::on_request_state!(state, &params, |st| process_validate_code(st, params).await)
         }
         "ValueSet/$validate-code" => {
             inject_accept_language(headers, &mut params);
-            process_vs_validate_code(state, params).await
+            super::on_request_state!(state, &params, |st| process_vs_validate_code(st, params)
+                .await)
         }
         "ConceptMap/$translate" => process_translate(state, params).await,
         other => Err(HtsError::InvalidRequest(format!(

@@ -1,0 +1,15 @@
+{
+  "resourceType": "Parameters",
+  "parameter": [
+    {
+      "name": "a",
+      "resource": {
+        "resourceType": "Patient"
+      }
+    },
+    {
+      "name": "b",
+      "valueString": "x"
+    }
+  ]
+}

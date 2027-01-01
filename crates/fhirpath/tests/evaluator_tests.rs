@@ -2485,15 +2485,15 @@ fn test_function_string_matches() {
     // Empty cases
     assert_eq!(
         eval("'abc'.matches('')", &context).unwrap(), // Add unwrap
-        EvaluationResult::boolean(true)
-    ); // Empty regex matches
+        EvaluationResult::Empty
+    ); // An empty regex says nothing (fhir-test-cases testConversionsAndEmpty24)
     assert_eq!(
         eval("''.matches('a')", &context).unwrap(), // Add unwrap
-        EvaluationResult::boolean(false)
+        EvaluationResult::Empty // An empty string says nothing (testConversionsAndEmpty23)
     );
     assert_eq!(
         eval("''.matches('')", &context).unwrap(), // Add unwrap
-        EvaluationResult::boolean(true)
+        EvaluationResult::Empty // An empty string says nothing (testConversionsAndEmpty23)
     );
     assert_eq!(
         eval("{}.matches('a')", &context).unwrap(),

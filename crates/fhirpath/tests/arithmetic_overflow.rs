@@ -5,6 +5,7 @@
 //! operations that panic on overflow, and a stored SearchParameter using one
 //! failed every later write of its base type in the tenant.
 
+use helios_fhirpath::EvaluationResult;
 use helios_fhirpath::evaluate_expression;
 use helios_fhirpath::evaluator::EvaluationContext;
 
@@ -55,7 +56,11 @@ fn power_within_the_range_is_unchanged() {
     let context = EvaluationContext::new_empty_with_default_version();
     let result = evaluate_expression("2.power(10)", &context).expect("evaluates");
     assert!(format!("{result:?}").contains("1024"), "{result:?}");
+    // An Integer result past the 32-bit Integer range is empty
+    // (fhir-test-cases testIntegerPowerAndTimeKeys8); a Decimal base keeps it.
     let result = evaluate_expression("10.power(28)", &context).expect("evaluates");
+    assert!(matches!(result, EvaluationResult::Empty), "{result:?}");
+    let result = evaluate_expression("10.0.power(28)", &context).expect("evaluates");
     assert!(
         format!("{result:?}").contains("10000000000000000000000000000"),
         "{result:?}"

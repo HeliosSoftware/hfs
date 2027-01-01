@@ -1481,6 +1481,29 @@ impl PostgresBackend {
         drop(session);
         result.map(|_| ())
     }
+
+    /// `ReindexTarget::restore_bulk_indexes` for PostgreSQL: joins the window
+    /// without dropping anything and leaves it, so the last run out builds what
+    /// is still recorded. The shared request waits for a build under way and
+    /// for the session of a failed one, which the server closes asynchronously.
+    pub(crate) async fn restore_bulk_indexes_pg(&self) -> StorageResult<()> {
+        if self.is_search_offloaded() {
+            return Ok(());
+        }
+        {
+            let mut state = self.bulk_index_rebuild.lock().await;
+            if state.active == 0 {
+                let session = self.bulk_rebuild_session().await?;
+                session
+                    .batch_execute(&lock_sql("pg_advisory_lock_shared"))
+                    .await
+                    .map_err(|e| internal_error(format!("bulk index rebuild lock: {e}")))?;
+                state.session = Some(session);
+            }
+            state.active += 1;
+        }
+        self.end_bulk_index_rebuild_pg().await
+    }
 }
 
 #[cfg(test)]

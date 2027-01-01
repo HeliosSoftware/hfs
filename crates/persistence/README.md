@@ -3639,11 +3639,66 @@ resource). A SQLite row `fetch_resources_page` cannot parse is reported as a
 per-resource error and no longer ends the rebuild of its type.
 
 A manifest ingested with indexing deferred records that it still owes a
-rebuild, in `bulk_manifests.index_pending` (SQLite schema v30), inside the
-transaction that publishes it. `SubmitWorkerStorage::list_manifests_awaiting_reindex`
-is what a restarted server scans to re-fire those rebuilds, and the marker is
-cleared once a generation finishes; backends that do not implement the three
-defaulted methods simply never resume, as before #1125.
+rebuild, in `bulk_manifests.index_pending` (SQLite schema v30), in the same
+atomic write that makes it terminal (`publish_manifest_artifacts` with
+`index_pending`).
+`SubmitWorkerStorage::list_manifests_awaiting_reindex` is what a restarted
+server scans to re-fire those rebuilds. The marker is cleared once a generation
+finishes clean or with only permanent errors, and kept when it failed twice or
+was cancelled. Backends that do not implement the three defaulted methods simply
+never resume, as before #1125.
+
+A re-fired rebuild continues where the interrupted one stopped (#4342). The
+automatic rebuild stores its progress in `search_reindex_checkpoints`, one row or
+document per tenant, through the `*_reindex_checkpoint` methods of
+`SubmitWorkerStorage`. Those are defaulted too: a store that does not implement
+them starts every interrupted rebuild over, and a wrapper store has to forward
+them. The progress is saved only after the index rows it describes, so it can lag
+behind the index but never lead it. `src/search/reindex_checkpoint.rs` states what
+a store must guarantee and when a checkpoint is discarded. Rebuilds by resource id
+and explicit `$reindex` jobs keep no checkpoint; the former run in groups of whole
+manifests of up to 50,000 resources, and a restart repeats at most one group. An index kept outside the
+checkpoint's store (Elasticsearch) says which index it is and how far it was
+written through `ReindexTarget::index_state`, and a rebuild starts over when it is
+another index or went back. That needs `index.translog.durability=request`, the
+Elasticsearch default: what is lost with `async`, or by restoring an old snapshot
+or data directory, after a rebuild has finished is not detected. Repair it with
+`$reindex`.
+
+On PostgreSQL a rebuild ends with an `ANALYZE` of `resources` and `search_index`
+(`ReindexSource::refresh_planner_statistics`; only `resources` when search is
+offloaded to Elasticsearch): every rebuild of whole types, `$reindex` included, and
+every one by type and time of more than 50,000 resources. A restarted server runs it
+once, after the last of the rebuilds it resumes, whatever their sizes and tenants; if
+it stops before that, the next start does. A crash of PostgreSQL resets the counters
+autovacuum decides by, so it may not analyze the tables by itself, and
+`Observation?status=final&_summary=count` then ran into the 30 s
+`statement_timeout` instead of taking 0.73 s. Statistics taken before a large load
+of other resource types had the same effect as none.
+
+Any other rebuild (one that names its resources, or up to 50,000 resources by type
+and time) analyzes a table only if it has no statistics or
+more than twice the pages PostgreSQL last recorded (`pg_class.relpages`), because an
+`ANALYZE` of a large `search_index` takes far longer than such a rebuild. `VACUUM`
+and `CREATE INDEX` also update `relpages`, so this can miss growth; autovacuum then
+refreshes the statistics. Rebuilds that follow each other share one check, after the
+last.
+
+The `ANALYZE` has no `statement_timeout`, waits at most 30 s for a lock, and on
+failure only logs a warning. A crash that leaves no rebuild pending is **not**
+covered: nothing runs at that start, so if searches are slow after one, run
+`ANALYZE resources, search_index;` by hand.
+
+> **Warning: going back to a build before #4342 and then upgrading again.** The
+> older build does not know `search_reindex_checkpoints` and leaves its rows in
+> place when it purges or clears the index (`$reindex` with `clearOnly`). The newer
+> build cannot tell, continues from the stale row and leaves resources out of the
+> search index. Stop every replica of the older build (do not mix both on one
+> database), and before starting the newer one again, run
+> `DELETE FROM search_reindex_checkpoints;` (SQLite, PostgreSQL) or
+> `db.search_reindex_checkpoints.deleteMany({})` (MongoDB, see
+> [`mongodb/schema-version.md`](mongodb/schema-version.md)). An interrupted rebuild
+> then starts over. If it already happened, run `$reindex`.
 
 The `hfs` binary exposes these as `HFS_ELASTICSEARCH_REQUEST_TIMEOUT_MS`,
 `HFS_ELASTICSEARCH_BULK_MAX_BYTES`, `HFS_ELASTICSEARCH_BULK_CONCURRENCY`,

@@ -42,7 +42,7 @@
 //! | `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` | 67108864 | Largest terminology server response body read, in bytes (`0` disables the limit) |
 //! | `HFS_VALIDATION_MODE` | off | Write-path validation: off, log, or enforce (422 on invalid) |
 //! | `HFS_VALIDATION_META_PROFILES` | true | Validate against `meta.profile` claims |
-//! | `HFS_VALIDATION_UNKNOWN_PROFILE` | warn | Unresolvable profiles: warn, error, or ignore |
+//! | `HFS_VALIDATION_UNKNOWN_PROFILE` | warn | Unresolvable profiles, and profiles claimed at a version that is not loaded (the loaded version is applied): warn, error, or ignore |
 //! | `HFS_VALIDATION_CONSTRAINTS` | true | Evaluate FHIRPath invariants |
 //! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; it also ends an invariant that is running, and the ones not reached or not finished are reported as one error (0 = no limit) |
 //! | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | dom-6 | Comma-separated constraint ids to skip |
@@ -815,7 +815,8 @@ pub struct ValidationConfig {
     pub mode: String,
     /// Validate against the profiles a resource claims in `meta.profile`.
     pub meta_profiles: bool,
-    /// Unresolvable profile references: `warn`, `error`, or `ignore`.
+    /// Unresolvable profile references, and references pinned to a version
+    /// that is not loaded: `warn`, `error`, or `ignore`.
     pub unknown_profile: String,
     /// Evaluate FHIRPath invariant constraints.
     pub constraints: bool,

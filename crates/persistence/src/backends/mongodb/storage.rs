@@ -105,6 +105,16 @@ fn read_driver_error(context: &str, err: MongoError) -> StorageError {
     StorageError::Backend(classify_mongodb_error(context, err))
 }
 
+/// [`read_driver_error`] for the reads of a search index rebuild, which also takes a shard
+/// without a primary (133) as `Unavailable`: the rebuild retries such a read, while a permanent
+/// error right after a resume discards the stored cursor (#4342).
+fn reindex_read_error(context: &str, err: MongoError) -> StorageError {
+    if driver_error_code(&err).is_some_and(super::reindex_pipeline::is_transient_write_code) {
+        return StorageError::Backend(mongodb_unavailable(context, &err));
+    }
+    read_driver_error(context, err)
+}
+
 /// A SearchParameter mutation staged during a bundle transaction. The variant
 /// records *that* a change occurred; the post-commit step only needs to know a
 /// tenant's SearchParameter overlay changed (to invalidate its cached registry),
@@ -3385,7 +3395,7 @@ impl ResourceStorage for MongoBackend {
         resources
             .count_documents(filter)
             .await
-            .or_query_error("Failed to count resources")
+            .map_err(|e| reindex_read_error("Failed to count resources", e))
     }
 
     async fn count_by_day(
@@ -4027,6 +4037,9 @@ impl ResourceStorage for MongoBackend {
             .delete_many(doc! { "_id.tenant_id": id })
             .await
             .or_query_error("purge delete (secondary_sync_failures)")?;
+        // The progress of an automatic index rebuild (#4342), whose cursors hold
+        // resource ids. A rebuild still running only updates it, never inserts.
+        self.discard_reindex_checkpoint(id).await?;
         // SQL query terminology relations are tenant-keyed documents (#2185).
         self.purge_tenant_sof_terminology(id).await?;
         // The recorded authority of the tenant's Subscription writers (#3021).
@@ -9717,6 +9730,8 @@ impl PurgableStorage for MongoBackend {
     /// one.
     async fn purge_all(&self, tenant: &TenantContext, resource_type: &str) -> StorageResult<u64> {
         let db = self.get_database().await?;
+        self.discard_reindex_checkpoint(tenant.tenant_id().as_str())
+            .await?;
         let mut run = PurgeAllRun::new(tenant.tenant_id().as_str(), resource_type);
         match self.purge_all_batches(&db, &mut run).await {
             Ok(()) => Ok(run.finished()),
@@ -10933,7 +10948,7 @@ impl MongoBackend {
             .projection(doc! { "_id": 0, "last_updated": 1 })
             .hint(Hint::Name(RESOURCES_TYPE_SCAN_INDEX.to_string()))
             .await
-            .map_err(|e| read_driver_error("Failed to probe newest resource", e))?;
+            .map_err(|e| reindex_read_error("Failed to probe newest resource", e))?;
         match found {
             Some(doc) => {
                 let ts = doc
@@ -10965,7 +10980,7 @@ impl MongoBackend {
             .projection(doc! { "_id": 0, "last_updated": 1 })
             .hint(Hint::Name(RESOURCES_TYPE_SCAN_INDEX.to_string()))
             .await
-            .map_err(|e| read_driver_error("Failed to probe oldest resource", e))?;
+            .map_err(|e| reindex_read_error("Failed to probe oldest resource", e))?;
         match found {
             Some(doc) => {
                 let ts = doc
@@ -10995,14 +11010,14 @@ impl MongoBackend {
             .limit(limit as i64)
             .hint(Hint::Name(hint.to_string()))
             .await
-            .or_query_error("Failed to fetch resources")?;
+            .map_err(|e| reindex_read_error("Failed to fetch resources", e))?;
         let mut docs: Vec<Document> = Vec::new();
         let mut bytes: u64 = 0;
         let mut capped = false;
         while stream
             .advance()
             .await
-            .or_query_error("Failed to advance cursor")?
+            .map_err(|e| reindex_read_error("Failed to advance cursor", e))?
         {
             let row_bytes = stream.current().as_bytes().len() as u64;
             if !reindex_page_admits(docs.len(), bytes, row_bytes, max_bytes) {
@@ -11410,7 +11425,7 @@ impl MongoBackend {
         db.collection::<Document>(Self::RESOURCES_COLLECTION)
             .count_documents(filter)
             .await
-            .or_query_error("Failed to count resources")
+            .map_err(|e| reindex_read_error("Failed to count resources", e))
     }
 
     /// Live resources of `resource_type` stored at or after `since`
@@ -11433,7 +11448,7 @@ impl MongoBackend {
             .count_documents(filter)
             .hint(Hint::Name(RESOURCES_TYPE_SCAN_INDEX.to_string()))
             .await
-            .or_query_error("Failed to count resources")
+            .map_err(|e| reindex_read_error("Failed to count resources", e))
     }
 }
 
@@ -11739,7 +11754,7 @@ impl ReindexSource for MongoBackend {
                 doc! { "tenant_id": tenant.tenant_id().as_str(), "is_deleted": false },
             )
             .await
-            .map_err(|e| read_driver_error("Failed to list resource types", e))?;
+            .map_err(|e| reindex_read_error("Failed to list resource types", e))?;
 
         Ok(types
             .into_iter()
@@ -11921,11 +11936,11 @@ impl ReindexSource for MongoBackend {
                 .find(filter)
                 .hint(Hint::Name(RESOURCES_IDENTITY_INDEX.to_string()))
                 .await
-                .or_query_error("Failed to fetch resources by ids")?;
+                .map_err(|e| reindex_read_error("Failed to fetch resources by ids", e))?;
             while cursor
                 .advance()
                 .await
-                .or_query_error("Failed to advance cursor")?
+                .map_err(|e| reindex_read_error("Failed to advance cursor", e))?
             {
                 let doc: Document = cursor
                     .deserialize_current()
@@ -12118,6 +12133,12 @@ impl ReindexTarget for MongoBackend {
         if resource_types.is_some_and(|types| types.is_empty()) {
             return Ok(0);
         }
+        // A rebuild resumed from its checkpoint would skip the resources whose
+        // rows go here (#4342). First, so a stop in between is safe, and also
+        // when search is offloaded: the checkpoint then describes the secondary's
+        // index, which the same run clears.
+        self.discard_reindex_checkpoint(tenant.tenant_id().as_str())
+            .await?;
         if self.is_search_offloaded() {
             return Ok(0);
         }
@@ -12371,34 +12392,45 @@ pub(super) async fn insert_search_entries_chunk(
         stats.inserted_entries += chunk.len() as u64;
         match collection.insert_many(chunk).ordered(false).await {
             Ok(_) => {}
-            Err(e) => match e.kind.as_ref() {
-                MongoErrorKind::InsertMany(insert_many) => {
-                    for write_error in insert_many.write_errors.iter().flatten() {
-                        let owner = owners[offset + write_error.index];
-                        insert_failures
-                            .entry(owner)
-                            .or_insert_with(|| format!("{error_context}: {}", write_error.message));
-                    }
-                    if insert_many.write_concern_error.is_some()
-                        || insert_many.write_errors.as_ref().is_none_or(Vec::is_empty)
-                    {
-                        return Err(
-                            super::reindex_pipeline::PageFailure::driver(error_context, e)
-                                .with_permanent(insert_failures),
-                        );
-                    }
-                }
-                _ => {
+            Err(e) => {
+                if fails_insert_page(&e, &owners[offset..], error_context, &mut insert_failures) {
                     return Err(
                         super::reindex_pipeline::PageFailure::driver(error_context, e)
                             .with_permanent(insert_failures),
                     );
                 }
-            },
+            }
         }
         offset += chunk.len();
     }
     Ok(insert_failures)
+}
+
+/// Attributes the write errors of a failed insert to the resources in `owners`,
+/// and returns whether the page fails as a whole: also when a document was only
+/// refused for now, which says nothing about the document.
+fn fails_insert_page(
+    error: &MongoError,
+    owners: &[usize],
+    error_context: &str,
+    insert_failures: &mut HashMap<usize, String>,
+) -> bool {
+    let MongoErrorKind::InsertMany(insert_many) = error.kind.as_ref() else {
+        return true;
+    };
+    let mut refused_for_now = false;
+    for write_error in insert_many.write_errors.iter().flatten() {
+        if super::reindex_pipeline::is_transient_write_code(write_error.code) {
+            refused_for_now = true;
+            continue;
+        }
+        insert_failures
+            .entry(owners[write_error.index])
+            .or_insert_with(|| format!("{error_context}: {}", write_error.message));
+    }
+    refused_for_now
+        || insert_many.write_concern_error.is_some()
+        || insert_many.write_errors.as_ref().is_none_or(Vec::is_empty)
 }
 
 /// Most catch-up rounds one type's `$reindex` walk runs (#1403).
@@ -14565,6 +14597,29 @@ mod transient_abort_tests {
         // The replay decision needs the server's label, which a constructed
         // command error cannot carry: the code alone is not a transient abort.
         assert!(aborted_without_conflicting_writer(&stale).is_none());
+    }
+
+    /// `mongos` reports a shard without a primary once per document (#4342).
+    #[test]
+    fn an_insert_a_shard_could_not_take_fails_the_page_and_not_its_documents() {
+        use super::super::reindex_pipeline::PageFailure;
+
+        let mut failures = HashMap::new();
+        let error = insert_many_write_error(133);
+        assert!(fails_insert_page(&error, &[7], "insert", &mut failures));
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(matches!(
+            PageFailure::driver("insert", error).fan_out(1)[0],
+            Err(StorageError::Backend(BackendError::Unavailable { .. }))
+        ));
+
+        let error = insert_many_write_error(121);
+        assert!(!fails_insert_page(&error, &[7], "insert", &mut failures));
+        assert!(failures.contains_key(&7));
+        assert!(matches!(
+            PageFailure::driver("insert", error).fan_out(1)[0],
+            Err(StorageError::Backend(BackendError::Internal { .. }))
+        ));
     }
 
     #[test]

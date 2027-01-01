@@ -42,7 +42,11 @@ use serde_json::Value;
 use std::sync::Arc;
 
 /// Policy for profile references (`meta.profile` / caller-supplied) that the
-/// resolver cannot resolve.
+/// resolver cannot resolve, or that pin a version (`url|version`) other than
+/// the one loaded under the URL. The loaded version is applied either way.
+///
+/// Elsewhere — a `base`, a profile slice — a pinned version that is not
+/// loaded is always a warning: the instance did not ask for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnknownProfilePolicy {
     /// Report as a warning-severity issue (default).
@@ -62,7 +66,8 @@ pub struct ValidationOptions {
     pub profiles: Vec<String>,
     /// Layer on the profiles the resource claims in `meta.profile`.
     pub use_meta_profiles: bool,
-    /// What to do when a profile reference cannot be resolved.
+    /// What to do when a profile reference cannot be resolved, or resolves
+    /// at another version than it pins.
     pub unknown_profile: UnknownProfilePolicy,
     /// Warn when a known extension sits at a resource root outside its
     /// declared context (#615). Off by default: HL7's own publisher places

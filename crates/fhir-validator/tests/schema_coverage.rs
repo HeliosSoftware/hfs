@@ -84,6 +84,7 @@ fn declared_fields(ctx: Ctx) -> BTreeSet<String> {
     match ctx {
         Ctx::Schema => keys_of(&FhirSchema {
             url: Some(String::new()),
+            version: Some(String::new()),
             name: Some(String::new()),
             base: Some(String::new()),
             kind: Some(String::new()),

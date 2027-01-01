@@ -1217,6 +1217,64 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
     }
 
+    async fn supplements_with_properties(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        if let Some(known) = self.known_property_supplements() {
+            return Ok(known.among(urls));
+        }
+        let backend = self.clone();
+        let urls = urls.to_vec();
+        super::request_blocking(move || {
+            let conn = backend
+                .pool()
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            Ok(backend.property_supplements(&conn)?.among(&urls))
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
+    async fn codes_filtered_by_supplements(
+        &self,
+        _ctx: &TenantContext,
+        system_url: &str,
+        version: Option<&str>,
+        filter: &serde_json::Value,
+        use_supplements: &[String],
+    ) -> Result<Option<Vec<String>>, HtsError> {
+        let backend = self.clone();
+        let system_url = system_url.to_string();
+        let version = version.map(str::to_string);
+        let filter = filter.clone();
+        let use_supplements = use_supplements.to_vec();
+        super::request_blocking(move || {
+            let conn = backend
+                .pool()
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            let supplements = backend.property_supplements(&conn)?;
+            let asked = supplements.asked_by_filter(
+                &system_url,
+                version.as_deref(),
+                &filter,
+                &use_supplements,
+            );
+            let Some((marked, test)) = asked else {
+                return Ok(None);
+            };
+            // No stored code system is meant: the codes come as the
+            // supplements write them.
+            super::supplement_filters::supplement_codes(&conn, "", &marked, &test)
+                .map(|codes| Some(codes.into_iter().collect()))
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
     async fn concept_codes_present(
         &self,
         _ctx: &TenantContext,
@@ -2344,10 +2402,10 @@ fn resolve_code_system_uncached(
                 .iter()
                 .map(|(id, _, v)| (id.clone(), v.clone()))
                 .collect();
-            let (matched_id, _) = super::code_system_select_version_match(&id_ver, ver)
-                .ok_or_else(|| {
-                    HtsError::NotFound(format!("CodeSystem not found: {url} (version {ver})"))
-                })?;
+            let (matched_id, _) =
+                crate::backends::validate_answer::select_version_match(&id_ver, ver).ok_or_else(
+                    || HtsError::NotFound(format!("CodeSystem not found: {url} (version {ver})")),
+                )?;
             candidates
                 .into_iter()
                 .find(|(id, _, _)| id == &matched_id)

@@ -41,6 +41,15 @@ mod hierarchy;
 pub(crate) mod known_properties;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub mod supplied;
+
+/// What `$expand` of an inline value set says when nothing it refers to is
+/// known (SQLite).
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const NOTHING_RESOLVED: &str =
+    "None of the systems in the inline ValueSet compose could be resolved";
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod supplement_filters;
 
 /// Take the "valid but is not active" rule violation out of a
@@ -67,6 +76,8 @@ pub(crate) fn forget_not_active_rule(response: &mut crate::types::ValidateCodeRe
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod compose_parameters;
 pub(crate) mod regex_filter;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod validate_answer;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod request_scope;

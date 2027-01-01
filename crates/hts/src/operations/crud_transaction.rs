@@ -216,7 +216,7 @@ impl CrudTransaction for SqliteTransaction {
         let id = id.to_owned();
         self.run_on_connection(move |conn| {
             Ok(crate::import::fhir_bundle::delete_resource_in_transaction(
-                conn, kind, &id,
+                conn, kind, &id, false,
             ))
         })
         .await
@@ -312,7 +312,7 @@ impl CrudTransaction for PostgresTransaction {
 
     async fn remove_normalized(&mut self, kind: ResourceKind, id: &str) -> Result<(), HtsError> {
         let client = self.transaction_client().await.map_err(storage_error)?;
-        crate::backends::postgres::delete_resource_in_transaction(client, kind, id).await
+        crate::backends::postgres::delete_resource_in_transaction(client, kind, id, false).await
     }
 }
 

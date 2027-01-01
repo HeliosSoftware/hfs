@@ -363,7 +363,8 @@ pub async fn subsumes_handler<B: TerminologyBackend>(
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
     let params = extract_parameter_array(&body)?;
-    Ok(respond(process_subsumes(&state, params).await, format))
+    let result = super::on_request_state!(&state, &params, |st| process_subsumes(st, params).await);
+    Ok(respond(result, format))
 }
 
 /// GET /CodeSystem/$subsumes?system=...&codeA=...&codeB=...
@@ -376,7 +377,8 @@ pub async fn get_subsumes_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let params = query_params_to_fhir_params(pairs);
-    Ok(respond(process_subsumes(&state, params).await, format))
+    let result = super::on_request_state!(&state, &params, |st| process_subsumes(st, params).await);
+    Ok(respond(result, format))
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

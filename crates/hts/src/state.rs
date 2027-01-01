@@ -498,6 +498,10 @@ pub struct AppState<B: TerminologyBackend> {
 
     /// Bounds how many batches (`POST /`, `$batch-validate-code`) run at once.
     batch_slots: RequestSlots,
+
+    /// Bounds how many requests that supply large code systems as
+    /// `tx-resource` are answered at once ([`crate::backends::supplied`]).
+    supplied_slots: RequestSlots,
 }
 
 /// Default for [`AppState::import_finalize_wait`]: comfortably inside the
@@ -563,7 +567,48 @@ impl<B: TerminologyBackend> AppState<B> {
                 "Too many batch requests are being answered; retry shortly",
             )
             .with_waiters_per_slot(BATCH_WAITERS_PER_SLOT),
+            supplied_slots: RequestSlots::new(
+                crate::backends::supplied::MAX_LARGE_SUPPLIED_REQUESTS,
+                SLOT_WAIT,
+                "Too many requests that supply large code systems (tx-resource) are being \
+                 answered; retry shortly",
+            )
+            .with_waiters_per_slot(BATCH_WAITERS_PER_SLOT),
         }
+    }
+
+    /// The state one request runs on when it is answered by `backend` in
+    /// place of this state's backend: the backend of a request that supplies
+    /// its own code systems ([`crate::backends::supplied::Overlay`]).
+    ///
+    /// The configuration, the stores and the request slots are this state's.
+    /// The response caches are new and empty, and go when the request does:
+    /// an answer computed from what one request supplied must never be
+    /// served to another, and must not survive the request.
+    pub(crate) fn for_request<O: TerminologyBackend>(&self, backend: O) -> AppState<O> {
+        let mut state = AppState::new(backend);
+        #[cfg(feature = "sqlite")]
+        {
+            state.resource_store = self.resource_store.clone();
+        }
+        #[cfg(feature = "postgres")]
+        {
+            state.resource_store_pg = self.resource_store_pg.clone();
+        }
+        state.max_expansion_size = self.max_expansion_size;
+        state.max_expansion_size_ceiling = self.max_expansion_size_ceiling;
+        state.max_search_page_bytes = self.max_search_page_bytes;
+        state.closure_rebuild_lock = Arc::clone(&self.closure_rebuild_lock);
+        state.import_finalize_wait = self.import_finalize_wait;
+        state.closure_slots = self.closure_slots.clone();
+        state.batch_slots = self.batch_slots.clone();
+        state.supplied_slots = self.supplied_slots.clone();
+        state
+    }
+
+    /// The slots of the requests that supply large code systems.
+    pub(crate) fn supplied_slots(&self) -> &RequestSlots {
+        &self.supplied_slots
     }
 
     /// Evict all cached `$expand` results and negative-cache entries, plus the

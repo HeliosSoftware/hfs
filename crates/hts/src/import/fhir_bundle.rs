@@ -250,6 +250,27 @@ fn supplement_stored_as(
         .unwrap_or(false))
 }
 
+/// True when a stored row that `condition` (over `params`) selects is a
+/// supplement that declares properties; the same test as
+/// [`crate::backends::supplement_filters::declares_properties`].
+#[cfg(feature = "sqlite")]
+fn stored_supplement_declares_properties(
+    conn: &Connection,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> Result<bool, HtsError> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM code_systems WHERE {condition} \
+                 AND content = 'supplement' \
+                 AND json_array_length(resource_json, '$.property') > 0)"
+        ),
+        params,
+        |row| row.get(0),
+    )
+    .map_err(|e| HtsError::StorageError(e.to_string()))
+}
+
 #[cfg(feature = "sqlite")]
 fn write_code_system(
     conn: &Connection,
@@ -332,11 +353,18 @@ fn write_code_system(
     stored_resource["id"] = serde_json::Value::String(public_id);
     let resource_json = serde_json::to_string(&stored_resource)
         .map_err(|error| HtsError::StorageError(error.to_string()))?;
-    // Asked before the row is written.
+    // Asked before the row is written. A supplement that stops declaring
+    // properties counts too: an older version of it may take over.
     let drops_expansions =
-        crate::backends::supplement_filters::declares_properties(&cs.resource_json)
-            && !replaces_same_supplement
-            && !supplement_stored_as(conn, cs, &resource_json)?;
+        if crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+            !replaces_same_supplement && !supplement_stored_as(conn, cs, &resource_json)?
+        } else {
+            stored_supplement_declares_properties(
+                conn,
+                "url = ?1 AND COALESCE(version, '') = COALESCE(?2, '')",
+                rusqlite::params![cs.url, cs.version],
+            )?
+        };
 
     // Upsert keyed on (url, version): a re-import of the same version updates
     // the existing row rather than creating a new one or wiping sibling
@@ -1188,11 +1216,13 @@ pub(crate) fn invalidate_expansion_cache_for_system(
 ///
 /// Compose filters read the property values of the supplements in use
 /// (`backends::supplement_filters`). An expansion that such a filter
-/// contributed to is never stored, so removing or changing a supplement
-/// leaves nothing stale. Writing one is different: an expansion stored
-/// before may lack the codes the supplement's values now select, in a value
-/// set of the supplemented code system or in any value set that imports
-/// one, and the rows do not say which. All of them go; they are a cache.
+/// contributed to is never stored, so none holds what a supplement gave. But
+/// one stored before a supplement was written may lack the codes its values
+/// now select, in a value set of the supplemented code system or in any
+/// value set that imports one, and the rows do not say which. The same goes
+/// for removing a supplement, or its properties: another one that was not
+/// read before, such as an older version of it, may take its place. All
+/// stored expansions go; they are a cache.
 /// (`?fhir_vs` expansions have no property filters and stay.)
 #[cfg(feature = "sqlite")]
 pub(crate) fn invalidate_expansions_for_property_supplement(
@@ -1367,7 +1397,7 @@ pub(crate) fn write_resource_in_transaction(
             replaces_same_supplement =
                 supplement_stored_as(conn, cs, &cs.resource_json.to_string())?;
         }
-        delete_resource_in_transaction(conn, kind, id)?;
+        delete_resource_in_transaction(conn, kind, id, replaces_same_supplement)?;
     }
     let mut stats = ImportStats::default();
     for cs in &parsed.code_systems {
@@ -1411,16 +1441,29 @@ pub(crate) fn write_resource_in_transaction(
 }
 
 /// Delete exactly one identity, including derived data, in the caller's transaction.
+/// `rewrites_same_supplement` is true when the caller writes the supplement
+/// again as it is stored, which leaves the stored expansions right.
 #[cfg(feature = "sqlite")]
 pub(crate) fn delete_resource_in_transaction(
     conn: &Connection,
     kind: crate::backends::resource_identity::ResourceKind,
     id: &str,
+    rewrites_same_supplement: bool,
 ) -> Result<(), HtsError> {
     match kind {
         ResourceKind::CodeSystem => {
             let url = get_code_system_url(conn, id)?;
+            // Asked before the row is deleted.
+            let drops_expansions = !rewrites_same_supplement
+                && stored_supplement_declares_properties(
+                    conn,
+                    "COALESCE(json_extract(resource_json, '$.id'), id) = ?1",
+                    [id],
+                )?;
             delete_code_system(conn, id)?;
+            if drops_expansions {
+                invalidate_expansions_for_property_supplement(conn)?;
+            }
             if let Some(url) = url {
                 invalidate_expansion_cache_for_system(conn, &url)?;
             }

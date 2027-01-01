@@ -75,7 +75,7 @@
 
 use crate::parser::{Expression, Invocation, Literal, Term, TypeSpecifier};
 use crate::terminology_functions::TerminologySession;
-use chrono::{Duration, Local, Months, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Local, Timelike};
 use helios_fhir::{FhirResource, FhirVersion};
 use helios_fhirpath_support::{
     EvaluationError, EvaluationResult, IntoEvaluationResult, PrimitiveElement, TypeInfoResult,
@@ -1009,73 +1009,6 @@ fn dec_sub(l: Decimal, r: Decimal) -> Result<Decimal, EvaluationError> {
 /// `l * r`, or `ArithmeticOverflow` when the product is outside the decimal range.
 fn dec_mul(l: Decimal, r: Decimal) -> Result<Decimal, EvaluationError> {
     l.checked_mul(r).ok_or(EvaluationError::ArithmeticOverflow)
-}
-
-/// `date` moved by `delta`, or `ArithmeticOverflow` when the duration or the
-/// result is outside chrono's range.
-fn shift_date(date: NaiveDate, delta: Option<Duration>) -> Result<NaiveDate, EvaluationError> {
-    delta
-        .and_then(|delta| date.checked_add_signed(delta))
-        .ok_or(EvaluationError::ArithmeticOverflow)
-}
-
-/// A calendar shift of `amount` years (`months_per_unit` 12) or months
-/// (`months_per_unit` 1) as a month count and a direction, or `None` when the
-/// count does not fit chrono's `Months`.
-fn calendar_months(amount: i64, months_per_unit: i64) -> Option<(Months, bool)> {
-    let months = amount.checked_mul(months_per_unit)?;
-    let count = u32::try_from(months.unsigned_abs()).ok()?;
-    Some((Months::new(count), months < 0))
-}
-
-/// `date` moved by `amount` calendar years or months, per FHIRPath Date/Time
-/// Arithmetic: the year and month components move, and a day that does not
-/// exist in the resulting month becomes that month's last day (Feb 29 + 1
-/// year = Feb 28). `ArithmeticOverflow` when the result is outside chrono's
-/// range.
-fn shift_date_months(
-    date: NaiveDate,
-    amount: i64,
-    months_per_unit: i64,
-) -> Result<NaiveDate, EvaluationError> {
-    calendar_months(amount, months_per_unit)
-        .and_then(|(months, backwards)| {
-            if backwards {
-                date.checked_sub_months(months)
-            } else {
-                date.checked_add_months(months)
-            }
-        })
-        .ok_or(EvaluationError::ArithmeticOverflow)
-}
-
-/// `dt` moved by `amount` calendar years or months, with the same
-/// last-day-of-month rule as [`shift_date_months`]; the time of day is kept.
-fn shift_datetime_months(
-    dt: NaiveDateTime,
-    amount: i64,
-    months_per_unit: i64,
-) -> Result<NaiveDateTime, EvaluationError> {
-    calendar_months(amount, months_per_unit)
-        .and_then(|(months, backwards)| {
-            if backwards {
-                dt.checked_sub_months(months)
-            } else {
-                dt.checked_add_months(months)
-            }
-        })
-        .ok_or(EvaluationError::ArithmeticOverflow)
-}
-
-/// `dt` moved by `delta`, or `ArithmeticOverflow` when the duration or the
-/// result is outside chrono's range.
-fn shift_datetime(
-    dt: NaiveDateTime,
-    delta: Option<Duration>,
-) -> Result<NaiveDateTime, EvaluationError> {
-    delta
-        .and_then(|delta| dt.checked_add_signed(delta))
-        .ok_or(EvaluationError::ArithmeticOverflow)
 }
 
 /// Applies decimal-only multiplicative operators (div, mod) to decimal values
@@ -3317,10 +3250,13 @@ fn evaluate_exists_with_criteria(
         return Ok(EvaluationResult::boolean(false)); // Exists is false for empty collection
     }
 
+    // A child context carries $index, as in where() and select().
+    let mut child_context = context.create_child_context();
     let held = crate::work_budget::held_bytes();
-    for item in items_to_check {
+    for (index, item) in items_to_check.iter().enumerate() {
+        child_context.current_index = Some(index);
         // Evaluate the criteria expression with the current item as $this, propagate error
-        let criteria_result = evaluate(criteria_expr, context, Some(&item))?;
+        let criteria_result = evaluate(criteria_expr, &child_context, Some(item))?;
         crate::work_budget::release_to(held);
         // exists returns true if the criteria evaluates to true for *any* item
         if criteria_result.to_boolean() {
@@ -3760,10 +3696,13 @@ fn evaluate_all_with_criteria(
         return Ok(EvaluationResult::boolean(true));
     }
 
+    // A child context carries $index, as in where() and select().
+    let mut child_context = context.create_child_context();
     let held = crate::work_budget::held_bytes();
-    for item in items_to_check {
+    for (index, item) in items_to_check.iter().enumerate() {
+        child_context.current_index = Some(index);
         // Evaluate the criteria expression with the current item as $this, propagate error
-        let criteria_result = evaluate(criteria_expr, context, Some(&item))?;
+        let criteria_result = evaluate(criteria_expr, &child_context, Some(item))?;
         crate::work_budget::release_to(held);
         // Check if criteria is boolean, otherwise error
         match criteria_result {
@@ -3904,6 +3843,30 @@ const VALUE_CONSUMING_FUNCTIONS: &[&str] = &[
     "sqrt",
     "truncate",
 ];
+
+/// A FHIR Quantity element as an arithmetic operand. One with a unit code is
+/// the System.Quantity it converts to. One whose unit is only display text
+/// (`unit` and no `code`) does not convert, so arithmetic with it is empty:
+/// `None`. Any other value is returned as it is.
+fn quantity_element_as_operand(
+    value: &EvaluationResult,
+) -> Option<std::borrow::Cow<'_, EvaluationResult>> {
+    use std::borrow::Cow;
+    match value {
+        EvaluationResult::Object { map, type_info }
+            if crate::out_of_range::is_fhir_quantity_type(type_info.as_ref()) =>
+        {
+            if quantity_unit_kind(value) == Some(QuantityUnitKind::Text) {
+                return None;
+            }
+            Some(
+                fhir_quantity_from_object(map, type_info.as_ref())
+                    .map_or(Cow::Borrowed(value), Cow::Owned),
+            )
+        }
+        _ => Some(Cow::Borrowed(value)),
+    }
+}
 
 /// Maps a value-less primitive element (extensions but no value) to Empty and
 /// leaves every other result untouched. Used at value-consuming sites only.
@@ -4352,7 +4315,9 @@ fn call_function_unchecked(
                 EvaluationResult::Decimal(_, _, _) => EvaluationResult::boolean(true), // Decimals can convert
                 EvaluationResult::String(s, _, _) => {
                     // Check if the string parses to a Decimal
-                    EvaluationResult::boolean(s.parse::<Decimal>().is_ok())
+                    EvaluationResult::boolean(
+                        crate::conversion_functions::parse_fhirpath_decimal(s).is_some(),
+                    )
                 }
                 // Other types are not convertible to Decimal
                 _ => EvaluationResult::boolean(false),
@@ -4413,7 +4378,18 @@ fn call_function_unchecked(
                     let lower = s.to_lowercase();
                     EvaluationResult::boolean(matches!(
                         lower.as_str(),
-                        "true" | "t" | "yes" | "1" | "1.0" | "false" | "f" | "no" | "0" | "0.0"
+                        "true"
+                            | "t"
+                            | "yes"
+                            | "y"
+                            | "1"
+                            | "1.0"
+                            | "false"
+                            | "f"
+                            | "no"
+                            | "n"
+                            | "0"
+                            | "0.0"
                     ))
                 }
                 // Other types are not convertible to Boolean
@@ -4448,8 +4424,8 @@ fn call_function_unchecked(
                     }
                 }
                 EvaluationResult::String(s, _, _) => match s.to_lowercase().as_str() {
-                    "true" | "t" | "yes" | "1" | "1.0" => EvaluationResult::boolean(true),
-                    "false" | "f" | "no" | "0" | "0.0" => EvaluationResult::boolean(false),
+                    "true" | "t" | "yes" | "y" | "1" | "1.0" => EvaluationResult::boolean(true),
+                    "false" | "f" | "no" | "n" | "0" | "0.0" => EvaluationResult::boolean(false),
                     _ => EvaluationResult::Empty,
                 },
                 EvaluationResult::Collection { .. } => unreachable!(),
@@ -5375,6 +5351,11 @@ fn call_function_unchecked(
                 None
             };
             Ok(match (invocation_base, &args[0]) {
+                // An empty string, or an empty regex, says nothing: empty.
+                (
+                    EvaluationResult::String(s, _, _),
+                    EvaluationResult::String(regex_pattern, _, _),
+                ) if s.is_empty() || regex_pattern.is_empty() => EvaluationResult::Empty,
                 (
                     EvaluationResult::String(s, _, _),
                     EvaluationResult::String(regex_pattern, _, _),
@@ -5429,6 +5410,11 @@ fn call_function_unchecked(
                 None
             };
             Ok(match (invocation_base, &args[0]) {
+                // An empty string, or an empty regex, says nothing: empty.
+                (
+                    EvaluationResult::String(s, _, _),
+                    EvaluationResult::String(regex_pattern, _, _),
+                ) if s.is_empty() || regex_pattern.is_empty() => EvaluationResult::Empty,
                 (
                     EvaluationResult::String(s, _, _),
                     EvaluationResult::String(regex_pattern, _, _),
@@ -6688,6 +6674,19 @@ fn call_function_unchecked(
 
                     // Calculate base^exponent
                     match power_decimal(decimal, exponent) {
+                        // An Integer to an Integer power that is a whole
+                        // number is an Integer: outside the 32-bit Integer
+                        // range it is empty. (2.power(-1) stays 0.5.)
+                        Ok(result)
+                            if matches!(exponent_arg, EvaluationResult::Integer(..))
+                                && result.fract() == Decimal::ZERO =>
+                        {
+                            Ok(result
+                                .to_i64()
+                                .filter(|v| fits_integer(*v))
+                                .map(EvaluationResult::integer)
+                                .unwrap_or(EvaluationResult::Empty))
+                        }
                         Ok(result) => {
                             // Check if result is an integer to return the most appropriate type
                             if result.fract() == Decimal::ZERO
@@ -7472,263 +7471,6 @@ fn call_function_unchecked(
     }
 }
 
-/// Adds a duration to a date string
-fn add_duration_to_date(
-    date_str: &str,
-    value: Decimal,
-    unit: &str,
-) -> Result<EvaluationResult, EvaluationError> {
-    // Parse the date
-    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(&format!("{}-01", date_str), "%Y-%m-%d"))
-        .or_else(|_| NaiveDate::parse_from_str(&format!("{}-01-01", date_str), "%Y-%m-%d"))
-        .map_err(|e| EvaluationError::TypeError(format!("Invalid date format: {}", e)))?;
-
-    // Check if using UCUM codes for month/year - these are not allowed with Date
-    // But word units (month, year) are allowed
-    if unit == "mo" || unit == "a" {
-        return Err(EvaluationError::TypeError(format!(
-            "Cannot add UCUM unit '{}' to a Date. Use word units 'month' or 'year' instead",
-            unit
-        )));
-    }
-
-    // Convert to UCUM unit for consistent handling
-    let ucum_unit = crate::ucum::calendar_to_ucum_unit(unit);
-
-    // Convert value to i64 for duration calculation
-    let amount = value.trunc().to_string().parse::<i64>().unwrap_or(0);
-
-    // Calculate new date based on unit
-    let new_date = match ucum_unit.as_str() {
-        // Calendar years and months; the day is clamped to the last day of
-        // the resulting month.
-        "a" => shift_date_months(date, amount, 12)?,
-        "mo" => shift_date_months(date, amount, 1)?,
-        "wk" => shift_date(date, Duration::try_weeks(amount))?,
-        "d" => shift_date(date, Duration::try_days(amount))?,
-        "h" => shift_date(date, Duration::try_hours(amount))?,
-        "min" => shift_date(date, Duration::try_minutes(amount))?,
-        "s" => shift_date(date, Duration::try_seconds(amount))?,
-        "ms" => shift_date(date, Duration::try_milliseconds(amount))?,
-        _ => {
-            return Err(EvaluationError::TypeError(format!(
-                "Unsupported time unit: {}",
-                unit
-            )));
-        }
-    };
-
-    Ok(EvaluationResult::date(
-        new_date.format("%Y-%m-%d").to_string(),
-    ))
-}
-
-/// Adds a duration to a datetime string
-fn add_duration_to_datetime(
-    dt_str: &str,
-    value: Decimal,
-    unit: &str,
-) -> Result<EvaluationResult, EvaluationError> {
-    // Store original timezone info if present
-    let tz_str = if dt_str.ends_with('Z') {
-        "Z".to_string()
-    } else if let Some(tz_pos) = dt_str.rfind(&['+', '-'][..]) {
-        // Check if this is a timezone offset (not just a negative date)
-        if tz_pos > 10 && dt_str[tz_pos..].contains(':') {
-            dt_str[tz_pos..].to_string()
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-
-    // Split off the timezone and record the precision of the time part, so
-    // `@2015-02-04T10Z` and `@2015-02-04T10:00Z` parse and keep their precision.
-    let local = dt_str[..dt_str.len() - tz_str.len()].trim_start_matches('@');
-    let (date_part, time_part) = local.split_once('T').unwrap_or((local, ""));
-    let time_fields = if time_part.is_empty() {
-        0
-    } else {
-        time_part.split(':').count()
-    };
-    let has_fraction = time_part.contains('.');
-    let normalized_time = match time_fields {
-        1 => format!("{time_part}:00:00"),
-        2 => format!("{time_part}:00"),
-        _ => time_part.to_string(),
-    };
-    let dt = NaiveDateTime::parse_from_str(
-        &format!("{date_part}T{normalized_time}"),
-        "%Y-%m-%dT%H:%M:%S%.f",
-    )
-    .map_err(|e| EvaluationError::TypeError(format!("Invalid datetime format: {}", e)))?;
-
-    // The UCUM definite durations 'a' and 'mo' are not calendar years and
-    // months, and the spec makes date/time arithmetic with them an error.
-    if unit == "mo" || unit == "a" {
-        return Err(EvaluationError::TypeError(format!(
-            "Cannot add UCUM unit '{}' to a DateTime. Use word units 'month' or 'year' instead",
-            unit
-        )));
-    }
-
-    // Convert to UCUM unit for consistent handling
-    let ucum_unit = crate::ucum::calendar_to_ucum_unit(unit);
-
-    // For sub-second precision, handle fractional values
-    let new_dt = if ucum_unit == "s" || ucum_unit == "ms" {
-        // Handle fractional seconds and milliseconds
-        let nanos = if ucum_unit == "ms" {
-            // Convert milliseconds to nanoseconds
-            dec_mul(value, Decimal::from(1_000_000))?
-                .trunc()
-                .to_string()
-                .parse::<i64>()
-                .unwrap_or(0)
-        } else {
-            // Convert seconds to nanoseconds
-            dec_mul(value, Decimal::from(1_000_000_000))?
-                .trunc()
-                .to_string()
-                .parse::<i64>()
-                .unwrap_or(0)
-        };
-        shift_datetime(dt, Some(Duration::nanoseconds(nanos)))?
-    } else {
-        // Convert value to i64 for other duration calculations
-        let amount = value.trunc().to_string().parse::<i64>().unwrap_or(0);
-
-        // Calculate new datetime based on unit
-        match ucum_unit.as_str() {
-            // Calendar years and months: the date part moves with the
-            // last-day-of-month rule, the time of day and offset are kept.
-            "a" => shift_datetime_months(dt, amount, 12)?,
-            "mo" => shift_datetime_months(dt, amount, 1)?,
-            "wk" => shift_datetime(dt, Duration::try_weeks(amount))?,
-            "d" => shift_datetime(dt, Duration::try_days(amount))?,
-            "h" => shift_datetime(dt, Duration::try_hours(amount))?,
-            "min" => shift_datetime(dt, Duration::try_minutes(amount))?,
-            _ => {
-                return Err(EvaluationError::TypeError(format!(
-                    "Unsupported time unit: {}",
-                    unit
-                )));
-            }
-        }
-    };
-
-    // Format the result in the input's precision, preserving any timezone.
-    // FHIRPath DateTime values include the @ prefix
-    let local_result = match time_fields {
-        1 => new_dt.format("%Y-%m-%dT%H").to_string(),
-        2 => new_dt.format("%Y-%m-%dT%H:%M").to_string(),
-        _ if has_fraction => format!(
-            "{}.{:03}",
-            new_dt.format("%Y-%m-%dT%H:%M:%S"),
-            new_dt.and_utc().timestamp_subsec_millis()
-        ),
-        _ => new_dt.format("%Y-%m-%dT%H:%M:%S").to_string(),
-    };
-    let result = format!("@{local_result}{tz_str}");
-
-    Ok(EvaluationResult::datetime(result))
-}
-
-/// Adds a duration to a time string
-fn add_duration_to_time(
-    time_str: &str,
-    value: Decimal,
-    unit: &str,
-) -> Result<EvaluationResult, EvaluationError> {
-    use chrono::NaiveTime;
-
-    // Parse the time - try multiple formats
-    let time = NaiveTime::parse_from_str(time_str, "%H:%M:%S%.f")
-        .or_else(|_| NaiveTime::parse_from_str(time_str, "%H:%M:%S"))
-        .or_else(|_| NaiveTime::parse_from_str(time_str, "%H:%M"))
-        .map_err(|e| EvaluationError::TypeError(format!("Invalid time format: {}", e)))?;
-
-    // Convert to UCUM unit for consistent handling
-    let ucum_unit = crate::ucum::calendar_to_ucum_unit(unit);
-
-    // Time arithmetic only supports time units (hours, minutes, seconds, milliseconds)
-    // Days and larger units don't make sense for time-of-day
-    match ucum_unit.as_str() {
-        "h" | "min" | "s" | "ms" => {}
-        _ => {
-            return Err(EvaluationError::TypeError(format!(
-                "Cannot add {} to Time. Only hour, minute, second, and millisecond units are supported",
-                unit
-            )));
-        }
-    }
-
-    // Convert the time to total nanoseconds since midnight
-    let total_nanos =
-        time.num_seconds_from_midnight() as i64 * 1_000_000_000 + time.nanosecond() as i64;
-
-    // Calculate the duration in nanoseconds
-    let duration_nanos = match ucum_unit.as_str() {
-        "h" => dec_mul(value, Decimal::from(3_600_000_000_000i64))?
-            .trunc()
-            .to_string()
-            .parse::<i64>()
-            .unwrap_or(0),
-        "min" => dec_mul(value, Decimal::from(60_000_000_000i64))?
-            .trunc()
-            .to_string()
-            .parse::<i64>()
-            .unwrap_or(0),
-        "s" => dec_mul(value, Decimal::from(1_000_000_000))?
-            .trunc()
-            .to_string()
-            .parse::<i64>()
-            .unwrap_or(0),
-        "ms" => dec_mul(value, Decimal::from(1_000_000))?
-            .trunc()
-            .to_string()
-            .parse::<i64>()
-            .unwrap_or(0),
-        _ => 0,
-    };
-
-    // Add the duration (Time wraps around midnight)
-    let new_total_nanos = total_nanos
-        .checked_add(duration_nanos)
-        .ok_or(EvaluationError::ArithmeticOverflow)?;
-
-    // Handle wrap-around (86400 seconds = 24 hours in nanoseconds)
-    const DAY_NANOS: i64 = 86_400_000_000_000;
-    let wrapped_nanos = if new_total_nanos >= DAY_NANOS {
-        new_total_nanos % DAY_NANOS
-    } else if new_total_nanos < 0 {
-        (new_total_nanos % DAY_NANOS + DAY_NANOS) % DAY_NANOS
-    } else {
-        new_total_nanos
-    };
-
-    // Convert back to time
-    let new_seconds = (wrapped_nanos / 1_000_000_000) as u32;
-    let new_nanos = (wrapped_nanos % 1_000_000_000) as u32;
-    let new_time = NaiveTime::from_num_seconds_from_midnight_opt(new_seconds, new_nanos)
-        .ok_or_else(|| EvaluationError::TypeError("Invalid time calculation".to_string()))?;
-
-    // Format the result, preserving original precision
-    let result = if time_str.contains('.') {
-        format!(
-            "@T{}.{:03}",
-            new_time.format("%H:%M:%S"),
-            new_time.nanosecond() / 1_000_000
-        )
-    } else {
-        format!("@T{}", new_time.format("%H:%M:%S"))
-    };
-
-    Ok(EvaluationResult::time(result))
-}
-
 /// Rounds a decimal value to the specified number of decimal places.
 ///
 /// FHIRPath `round()` is a "traditional round (i.e. 0.5 or higher will round
@@ -8010,6 +7752,13 @@ fn apply_multiplicative(
     // arithmetic treats it as an empty operand.
     let left = valueless_element_as_empty(left);
     let right = valueless_element_as_empty(right);
+    let (Some(left), Some(right)) = (
+        quantity_element_as_operand(left),
+        quantity_element_as_operand(right),
+    ) else {
+        return Ok(EvaluationResult::Empty);
+    };
+    let (left, right) = (left.as_ref(), right.as_ref());
 
     // Arithmetic on a decimal beyond rust_decimal's range (`1e999999999`) would
     // mean expanding it, so the result is empty (#2716).
@@ -8345,6 +8094,22 @@ fn apply_additive_unchecked(
     // arithmetic treats it as an empty operand.
     let left = valueless_element_as_empty(left);
     let right = valueless_element_as_empty(right);
+    // `&` is not arithmetic: a Quantity element stays what it is for it.
+    let (left, right) = if op == "&" {
+        (
+            std::borrow::Cow::Borrowed(left),
+            std::borrow::Cow::Borrowed(right),
+        )
+    } else {
+        let (Some(left), Some(right)) = (
+            quantity_element_as_operand(left),
+            quantity_element_as_operand(right),
+        ) else {
+            return Ok(EvaluationResult::Empty);
+        };
+        (left, right)
+    };
+    let (left, right) = (left.as_ref(), right.as_ref());
 
     // Arithmetic on a decimal beyond rust_decimal's range (`1e999999999`) would
     // mean expanding it, so the result is empty (#2716). `&` is not arithmetic:
@@ -8421,7 +8186,7 @@ fn apply_additive_unchecked(
                     EvaluationResult::Quantity(val, unit, _, _),
                 ) => {
                     if crate::ucum::is_time_unit(unit) {
-                        add_duration_to_date(date_str, *val, unit)?
+                        crate::date_arithmetic::add_to_date(date_str, *val, unit)?
                     } else {
                         return Err(EvaluationError::TypeError(format!(
                             "Cannot add Date and Quantity with non-time unit '{}'",
@@ -8434,7 +8199,7 @@ fn apply_additive_unchecked(
                     EvaluationResult::Date(date_str, _, _),
                 ) => {
                     if crate::ucum::is_time_unit(unit) {
-                        add_duration_to_date(date_str, *val, unit)?
+                        crate::date_arithmetic::add_to_date(date_str, *val, unit)?
                     } else {
                         return Err(EvaluationError::TypeError(format!(
                             "Cannot add Quantity with non-time unit '{}' and Date",
@@ -8447,7 +8212,7 @@ fn apply_additive_unchecked(
                     EvaluationResult::Quantity(val, unit, _, _),
                 ) => {
                     if crate::ucum::is_time_unit(unit) {
-                        add_duration_to_datetime(dt_str, *val, unit)?
+                        crate::date_arithmetic::add_to_datetime(dt_str, *val, unit)?
                     } else {
                         return Err(EvaluationError::TypeError(format!(
                             "Cannot add DateTime and Quantity with non-time unit '{}'",
@@ -8460,7 +8225,7 @@ fn apply_additive_unchecked(
                     EvaluationResult::DateTime(dt_str, _, _),
                 ) => {
                     if crate::ucum::is_time_unit(unit) {
-                        add_duration_to_datetime(dt_str, *val, unit)?
+                        crate::date_arithmetic::add_to_datetime(dt_str, *val, unit)?
                     } else {
                         return Err(EvaluationError::TypeError(format!(
                             "Cannot add Quantity with non-time unit '{}' and DateTime",
@@ -8474,7 +8239,7 @@ fn apply_additive_unchecked(
                     EvaluationResult::Quantity(val, unit, _, _),
                 ) => {
                     if crate::ucum::is_time_unit(unit) {
-                        add_duration_to_time(time_str, *val, unit)?
+                        crate::date_arithmetic::add_to_time(time_str, *val, unit)?
                     } else {
                         return Err(EvaluationError::TypeError(format!(
                             "Cannot add Time and Quantity with non-time unit '{}'",
@@ -8487,7 +8252,7 @@ fn apply_additive_unchecked(
                     EvaluationResult::Time(time_str, _, _),
                 ) => {
                     if crate::ucum::is_time_unit(unit) {
-                        add_duration_to_time(time_str, *val, unit)?
+                        crate::date_arithmetic::add_to_time(time_str, *val, unit)?
                     } else {
                         return Err(EvaluationError::TypeError(format!(
                             "Cannot add Quantity with non-time unit '{}' and Time",
@@ -8722,7 +8487,7 @@ fn apply_additive_unchecked(
                 ) => {
                     if crate::ucum::is_time_unit(unit) {
                         // Negate the value for subtraction
-                        add_duration_to_date(date_str, -*val, unit)?
+                        crate::date_arithmetic::add_to_date(date_str, -*val, unit)?
                     } else {
                         return Err(EvaluationError::TypeError(format!(
                             "Cannot subtract Quantity with non-time unit '{}' from Date",
@@ -8737,7 +8502,7 @@ fn apply_additive_unchecked(
                 ) => {
                     if crate::ucum::is_time_unit(unit) {
                         // Negate the value for subtraction
-                        add_duration_to_datetime(dt_str, -*val, unit)?
+                        crate::date_arithmetic::add_to_datetime(dt_str, -*val, unit)?
                     } else {
                         return Err(EvaluationError::TypeError(format!(
                             "Cannot subtract Quantity with non-time unit '{}' from DateTime",
@@ -8752,7 +8517,7 @@ fn apply_additive_unchecked(
                 ) => {
                     if crate::ucum::is_time_unit(unit) {
                         // Negate the value for subtraction
-                        add_duration_to_time(time_str, -*val, unit)?
+                        crate::date_arithmetic::add_to_time(time_str, -*val, unit)?
                     } else {
                         return Err(EvaluationError::TypeError(format!(
                             "Cannot subtract Quantity with non-time unit '{}' from Time",
@@ -9349,6 +9114,39 @@ fn compare_inequality(
 
 /// Compares two values for equality - Returns Result now
 #[allow(clippy::only_used_in_recursion)]
+/// True when one operand is a String and the other a Date, DateTime or Time,
+/// or one is a DateTime and the other a Time. A String that carries a FHIR
+/// temporal type (a `date` or `dateTime` element read as text) still compares
+/// as that type.
+fn temporal_type_mismatch(left: &EvaluationResult, right: &EvaluationResult) -> bool {
+    fn is_temporal(v: &EvaluationResult) -> bool {
+        matches!(
+            v,
+            EvaluationResult::Date(..)
+                | EvaluationResult::DateTime(..)
+                | EvaluationResult::Time(..)
+        )
+    }
+    fn is_plain_string(v: &EvaluationResult) -> bool {
+        match v {
+            EvaluationResult::String(_, type_info, _) => !type_info.as_ref().is_some_and(|ti| {
+                matches!(
+                    ti.name.as_str(),
+                    "date" | "dateTime" | "instant" | "time" | "Date" | "DateTime" | "Time"
+                )
+            }),
+            _ => false,
+        }
+    }
+    (is_plain_string(left) && is_temporal(right))
+        || (is_temporal(left) && is_plain_string(right))
+        || matches!(
+            (left, right),
+            (EvaluationResult::DateTime(..), EvaluationResult::Time(..))
+                | (EvaluationResult::Time(..), EvaluationResult::DateTime(..))
+        )
+}
+
 pub(crate) fn compare_equality(
     left: &EvaluationResult,
     op: &str,
@@ -9397,6 +9195,16 @@ pub(crate) fn compare_equality(
         match op {
             "=" => return Ok(EvaluationResult::Empty),
             "~" => return Ok(EvaluationResult::boolean(false)),
+            _ => {}
+        }
+    }
+
+    // Values of different types are not equal (Equality): a String is not a
+    // Date, DateTime or Time whatever its text, so `'2012' = @2012` is false
+    // rather than true, and a DateTime is not a Time.
+    if temporal_type_mismatch(&l_cmp, &r_cmp) {
+        match op {
+            "=" | "~" => return Ok(EvaluationResult::boolean(false)),
             _ => {}
         }
     }
