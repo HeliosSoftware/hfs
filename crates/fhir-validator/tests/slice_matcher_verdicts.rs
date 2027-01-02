@@ -53,12 +53,36 @@ fn issues(
         slice_binding_version: Some(FhirVersion::R4),
         ..Default::default()
     };
+    issues_with(resolver, opts, resource)
+}
+
+fn issues_with(
+    resolver: Arc<dyn helios_fhir_validator::SchemaResolver>,
+    opts: ValidationOptions,
+    resource: &Value,
+) -> Vec<(ErrorKind, String)> {
     Validator::new(resolver)
         .validate_sync(resource, &opts)
         .errors
         .into_iter()
         .map(|e| (e.kind, format!("{} {}", e.path, e.message)))
         .collect()
+}
+
+/// An invariant evaluator that passes every constraint: these tests are
+/// about bindings, and without an evaluator a profile's invariants leave
+/// conformance unknown.
+struct PassAll;
+
+impl helios_fhir_validator::ConstraintEvaluator for PassAll {
+    fn evaluate_all(
+        &self,
+        _resource: &Value,
+        _version: FhirVersion,
+        constraints: &[helios_fhir_validator::DeferredConstraint<'_>],
+    ) -> Vec<helios_fhir_validator::ConstraintOutcome> {
+        vec![helios_fhir_validator::ConstraintOutcome::Passed; constraints.len()]
+    }
 }
 
 /// `Observation.component` sliced by the type of `value[x]`, one slice
@@ -339,6 +363,204 @@ fn a_profile_slice_does_not_take_another_profile_of_the_same_type() {
     let found = bundle_issues(&["a"]);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].1.contains("min cardinality"), "{found:?}");
+}
+
+/// An Observation profile told apart from its siblings only by a required
+/// binding on `code`, to a value set an implementation guide defines.
+fn observation_bound(id: &str) -> Value {
+    sd(
+        id,
+        "Observation",
+        json!([{
+            "id": "Observation.code", "path": "Observation.code",
+            "binding": { "strength": "required",
+                         "valueSet": format!("http://example.org/fhir/ValueSet/{id}") }
+        }]),
+    )
+}
+
+/// An Observation profile told apart from its siblings only by an invariant.
+fn observation_with_invariant(id: &str, code: &str) -> Value {
+    sd(
+        id,
+        "Observation",
+        json!([{
+            "id": "Observation", "path": "Observation",
+            "constraint": [{
+                "key": format!("{id}-1"), "severity": "error", "human": "the code is fixed",
+                "expression": format!("code.coding.where(code = '{code}').exists()")
+            }]
+        }]),
+    )
+}
+
+/// One entry, claiming `claims`, in the Bundle of two Observation profiles.
+fn one_entry_issues(profiles: [Value; 2], claims: &[&str]) -> Vec<(ErrorKind, String)> {
+    let [a, b] = profiles;
+    let mut observation = json!({
+        "resourceType": "Observation", "id": "o", "status": "final",
+        "code": coded("http://example.org/cs", "a")
+    });
+    if !claims.is_empty() {
+        let urls: Vec<String> = claims.iter().map(|id| profile_url(id)).collect();
+        observation["meta"] = json!({ "profile": urls });
+    }
+    issues(
+        &[bundle_of_two_profiles(), a, b],
+        ConvertOptions::default(),
+        "two-obs-bundle",
+        &json!({ "resourceType": "Bundle", "type": "collection", "entry": [{
+            "fullUrl": "urn:uuid:00000000-0000-0000-0000-000000000000",
+            "resource": observation
+        }] }),
+    )
+}
+
+/// The slice matcher evaluates neither bindings nor invariants. An entry that
+/// fits two profiles as far as it can tell is not known to be in both slices,
+/// and is not reported as ambiguous (#3404: a laboratory result in an IPS
+/// Bundle fits the pregnancy profiles that way).
+#[test]
+fn an_unclaimed_fit_with_two_profiles_is_not_ambiguous() {
+    for profiles in [
+        [observation_bound("obs-a"), observation_bound("obs-b")],
+        [
+            observation_with_invariant("obs-a", "a"),
+            observation_with_invariant("obs-b", "b"),
+        ],
+    ] {
+        assert_eq!(one_entry_issues(profiles.clone(), &[]), vec![]);
+        // One claim puts it in one slice; the other is still only a fit.
+        assert_eq!(one_entry_issues(profiles, &["obs-a"]), vec![]);
+    }
+}
+
+/// A claim the entry does not live up to is not a second membership, and
+/// neither is a claim on a profile that is not loaded.
+#[test]
+fn a_claim_the_entry_does_not_meet_is_not_ambiguous() {
+    let claims = ["obs-a", "obs-b"];
+    let false_claim = [
+        observation_coded("obs-a", "a"),
+        observation_coded("obs-b", "b"),
+    ];
+    let not_loaded = [
+        observation_coded("obs-a", "a"),
+        observation_coded("obs-other", "b"),
+    ];
+    for profiles in [false_claim, not_loaded] {
+        let found = one_entry_issues(profiles, &claims);
+        assert!(
+            found
+                .iter()
+                .all(|(kind, _)| *kind != ErrorKind::SliceAmbiguous),
+            "{found:?}"
+        );
+    }
+}
+
+/// An entry that claims both profiles, and fits both, is in both slices.
+#[test]
+fn an_entry_that_claims_two_sliced_profiles_is_ambiguous() {
+    // Both profiles fix the code the entry carries, so it fits both.
+    let found = one_entry_issues_judged(
+        [
+            observation_coded("obs-a", "a"),
+            observation_coded("obs-b", "a"),
+        ],
+        &["obs-a", "obs-b"],
+    );
+    assert_eq!(
+        found,
+        vec![(
+            ErrorKind::SliceAmbiguous,
+            "Bundle.entry.0 item matches more than one slice: 'a', 'b'".to_string()
+        )]
+    );
+}
+
+/// One entry, claiming `claims`, validated with invariants evaluated.
+fn one_entry_issues_judged(profiles: [Value; 2], claims: &[&str]) -> Vec<(ErrorKind, String)> {
+    let [a, b] = profiles;
+    let mut overlay = SchemaRegistry::new();
+    for sd in [bundle_of_two_profiles(), a, b] {
+        let conversion = convert_with(&sd, &ConvertOptions::default()).expect("converts");
+        assert!(overlay.insert(conversion.schema));
+    }
+    let resolver = Arc::new(CompositeResolver::new(vec![
+        Arc::new(overlay),
+        core_registry(FhirVersion::R4),
+    ]));
+    let urls: Vec<String> = claims.iter().map(|id| profile_url(id)).collect();
+    let opts = ValidationOptions {
+        profiles: vec![profile_url("two-obs-bundle")],
+        unknown_profile: UnknownProfilePolicy::Error,
+        slice_binding_version: Some(FhirVersion::R4),
+        slice_constraints: Some(Arc::new(PassAll)),
+        fhir_version: FhirVersion::R4,
+        ..Default::default()
+    };
+    issues_with(
+        resolver,
+        opts,
+        &json!({ "resourceType": "Bundle", "type": "collection", "entry": [{
+            "fullUrl": "urn:uuid:00000000-0000-0000-0000-000000000000",
+            "resource": {
+                "resourceType": "Observation", "id": "o", "status": "final",
+                "code": coded("http://example.org/cs", "a"),
+                "meta": { "profile": urls }
+            }
+        }] }),
+    )
+}
+
+/// Without an evaluator for invariants, a claim cannot be confirmed: the
+/// core Observation invariants alone leave conformance unknown.
+#[test]
+fn a_claim_is_not_confirmed_while_invariants_are_not_evaluated() {
+    let found = one_entry_issues(
+        [
+            observation_coded("obs-a", "a"),
+            observation_coded("obs-b", "a"),
+        ],
+        &["obs-a", "obs-b"],
+    );
+    assert!(
+        found
+            .iter()
+            .all(|(kind, _)| *kind != ErrorKind::SliceAmbiguous),
+        "{found:?}"
+    );
+}
+
+/// The profiles' ValueSets cannot be judged here, so the claims cannot be
+/// confirmed, and the entry is not reported as ambiguous.
+#[test]
+fn claims_on_profiles_bound_to_unjudged_value_sets_are_not_ambiguous() {
+    let found = one_entry_issues(
+        [observation_bound("obs-a"), observation_bound("obs-b")],
+        &["obs-a", "obs-b"],
+    );
+    assert!(
+        found
+            .iter()
+            .all(|(kind, _)| *kind != ErrorKind::SliceAmbiguous),
+        "{found:?}"
+    );
+}
+
+/// The entry's code is `a`, which `obs-b` (fixed to `b`) rules out, so the
+/// claim on `obs-b` does not put it in that slice.
+#[test]
+fn a_claim_its_profile_rules_out_is_not_a_match() {
+    let found = one_entry_issues(
+        [
+            observation_coded("obs-a", "a"),
+            observation_coded("obs-b", "b"),
+        ],
+        &["obs-a", "obs-b"],
+    );
+    assert_eq!(found, vec![]);
 }
 
 /// The profile of slice b is not loaded, so nothing can say which entries

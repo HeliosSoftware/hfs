@@ -23,9 +23,9 @@ use dashmap::DashMap;
 use helios_fhir::FhirVersion;
 use helios_fhir_validator::fhirpath_effects::FhirPathConstraintEvaluator;
 use helios_fhir_validator::{
-    CodedValue, CompositeResolver, EffectHandlers, ErrorKind, SchemaRegistry, SchemaResolver,
-    Severity, TerminologyError, TerminologyProvider, UnknownProfilePolicy, ValidationError,
-    ValidationOptions, Validator, dotted_to_fhirpath,
+    CodedValue, CompositeResolver, EffectHandlers, ErrorKind, Membership, SchemaRegistry,
+    SchemaResolver, Severity, TerminologyError, TerminologyProvider, UnknownProfilePolicy,
+    ValidationError, ValidationOptions, Validator, dotted_to_fhirpath,
 };
 use helios_observability::redact::redact_url;
 use helios_persistence::core::bulk_submit_input::redact_urls_in;
@@ -281,7 +281,7 @@ pub enum ValidationMode {
 /// once per process); hold one in `AppState` for the AST cache to pay off.
 pub struct ValidationService {
     mode: ValidationMode,
-    constraint_evaluator: Option<FhirPathConstraintEvaluator>,
+    constraint_evaluator: Option<Arc<FhirPathConstraintEvaluator>>,
     terminology: Option<Arc<dyn TerminologyProvider>>,
     /// Constraint ids never evaluated (default: `dom-6`, the narrative
     /// warning that fires on almost every machine-generated resource).
@@ -309,9 +309,9 @@ impl Default for ValidationService {
     fn default() -> Self {
         Self {
             mode: ValidationMode::Off,
-            constraint_evaluator: Some(constraint_evaluator(
+            constraint_evaluator: Some(Arc::new(constraint_evaluator(
                 ValidationConfig::default().constraint_budget_ms,
-            )),
+            ))),
             terminology: None,
             suppress_constraints: vec!["dom-6".to_string()],
             terminology_fail_closed: false,
@@ -372,7 +372,7 @@ impl ValidationService {
             mode,
             constraint_evaluator: config
                 .constraints
-                .then(|| constraint_evaluator(config.constraint_budget_ms)),
+                .then(|| Arc::new(constraint_evaluator(config.constraint_budget_ms))),
             terminology,
             suppress_constraints: config.suppress_constraints.clone(),
             terminology_fail_closed: config.terminology_fail == "closed",
@@ -424,12 +424,22 @@ impl ValidationService {
             // value sets embedded for this version. They cover core bindings
             // only: `upsert_stored_profile` emits the matchers that read them.
             slice_binding_version: Some(version),
+            // Slice matching asks the same terminology provider as the
+            // binding checks, and checks profile invariants with the same
+            // evaluator, so a profile slice holds only the items that
+            // conform to its profile (#3404).
+            slice_terminology_provider: self.terminology.clone(),
+            slice_constraints: self
+                .constraint_evaluator
+                .as_ref()
+                .map(|e| Arc::clone(e) as Arc<dyn helios_fhir_validator::ConstraintEvaluator>),
+            fhir_version: version,
             ..Default::default()
         };
         let handlers = EffectHandlers {
             constraints: self
                 .constraint_evaluator
-                .as_ref()
+                .as_deref()
                 .map(|e| e as &dyn helios_fhir_validator::ConstraintEvaluator),
             terminology: self.terminology.as_deref(),
             suppress_constraints: &self.suppress_constraints,
@@ -937,7 +947,7 @@ pub struct RemoteTerminologyProvider {
     base_url: String,
     client: reqwest::Client,
     /// `(valueSet, coded-token)` → validity, cached for [`CACHE_TTL`].
-    cache: DashMap<String, (bool, Instant)>,
+    cache: DashMap<String, (Membership, Instant)>,
     /// Largest 2xx response body read, in decoded bytes.
     max_response_bytes: u64,
 }
@@ -1001,19 +1011,58 @@ impl RemoteTerminologyProvider {
 
 #[async_trait]
 impl TerminologyProvider for RemoteTerminologyProvider {
+    /// [`Self::validate_code`] reads unknown as "not disproved", as the
+    /// embedded core terminology does for a ValueSet it does not hold.
+    async fn membership(&self, value_set: &str, coded: &CodedValue) -> Membership {
+        match self.answer(value_set, coded).await {
+            Ok(verdict) => verdict,
+            Err(e) => Membership::Unknown(e.0),
+        }
+    }
+
     async fn validate_code(
         &self,
         value_set: &str,
         coded: &CodedValue,
     ) -> Result<bool, TerminologyError> {
+        match self.answer(value_set, coded).await? {
+            Membership::InSet | Membership::Unknown(_) => Ok(true),
+            Membership::NotInSet => Ok(false),
+        }
+    }
+}
+
+impl RemoteTerminologyProvider {
+    /// The cached `$validate-code` answer. A failure to get one is an error.
+    async fn answer(
+        &self,
+        value_set: &str,
+        coded: &CodedValue,
+    ) -> Result<Membership, TerminologyError> {
         let key = format!("{value_set}|{coded:?}");
         if let Some(entry) = self.cache.get(&key) {
-            let (verdict, at) = *entry;
+            let (verdict, at) = &*entry;
             if at.elapsed() < CACHE_TTL {
-                return Ok(verdict);
+                return Ok(verdict.clone());
             }
         }
+        // A failure is not cached: the next call asks again.
+        let verdict = self.ask(value_set, coded).await?;
+        self.cache.insert(key, (verdict.clone(), Instant::now()));
+        Ok(verdict)
+    }
 
+    /// Ask `$validate-code` and read the answer.
+    ///
+    /// A server that lacks the ValueSet answers an error status. One that
+    /// lacks a CodeSystem the ValueSet draws on answers `result: false`
+    /// with `x-unknown-system` or `x-caused-by-unknown-system`: the code
+    /// was not checked, so that is unknown too, not "not in the set".
+    async fn ask(
+        &self,
+        value_set: &str,
+        coded: &CodedValue,
+    ) -> Result<Membership, TerminologyError> {
         let url = format!("{}/ValueSet/$validate-code", self.base_url);
         let response = self
             .client
@@ -1029,6 +1078,10 @@ impl TerminologyProvider for RemoteTerminologyProvider {
                 ))
             })?;
         if !response.status().is_success() {
+            // HTTP errors stay errors for `validate_code` (fail-closed
+            // bindings still fire). `membership` maps them to unknown, so
+            // slice matching does not treat a missing ValueSet as "not in
+            // the set". Failures are not cached.
             return Err(TerminologyError(format!(
                 "{} returned {}",
                 redact_url(&url),
@@ -1054,22 +1107,39 @@ impl TerminologyProvider for RemoteTerminologyProvider {
                     redact_urls_in(&other.to_string())
                 )),
             })?;
-        let verdict = body
+        let params = body
             .get("parameter")
             .and_then(Value::as_array)
-            .and_then(|params| {
-                params
-                    .iter()
-                    .find(|p| p.get("name").and_then(Value::as_str) == Some("result"))
-            })
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let named = |name: &str| {
+            params
+                .iter()
+                .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+        };
+        let verdict = named("result")
             .and_then(|p| p.get("valueBoolean"))
             .and_then(Value::as_bool)
             .ok_or_else(|| {
                 TerminologyError("no boolean 'result' parameter in response".to_string())
             })?;
-
-        self.cache.insert(key, (verdict, Instant::now()));
-        Ok(verdict)
+        if verdict {
+            return Ok(Membership::InSet);
+        }
+        let unknown_system = params.iter().any(|p| {
+            matches!(
+                p.get("name").and_then(Value::as_str),
+                Some("x-unknown-system" | "x-caused-by-unknown-system")
+            )
+        });
+        if unknown_system {
+            let message = named("message")
+                .and_then(|p| p.get("valueString"))
+                .and_then(Value::as_str)
+                .unwrap_or("a CodeSystem the ValueSet draws on is not held");
+            return Ok(Membership::Unknown(message.to_string()));
+        }
+        Ok(Membership::NotInSet)
     }
 }
 
@@ -1108,6 +1178,7 @@ pub fn to_outcome_issue(error: &ValidationError) -> Issue {
         | ErrorKind::SliceCardinality
         | ErrorKind::SliceUnmatched
         | ErrorKind::SliceOrder
+        | ErrorKind::SliceAmbiguous
         | ErrorKind::Choice
         | ErrorKind::ChoiceExcluded
         | ErrorKind::EmptyObject
@@ -1778,5 +1849,147 @@ mod stored_profile_tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         assert!(!has_errors(&issues_for(&service, &claiming).await));
+    }
+}
+
+#[cfg(test)]
+mod slice_terminology_answer_tests {
+    use super::*;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn provider_answering(
+        status: u16,
+        body: Value,
+    ) -> (MockServer, RemoteTerminologyProvider) {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        let provider = RemoteTerminologyProvider::new(server.uri(), Duration::from_secs(5));
+        (server, provider)
+    }
+
+    fn lab_code() -> CodedValue {
+        CodedValue::Coding(json!({ "system": "http://loinc.org", "code": "882-1" }))
+    }
+
+    const EDD: &str = "http://hl7.org/fhir/uv/ips/ValueSet/edd-method-uv-ips";
+
+    /// HTS answers `result: false` when it lacks a CodeSystem the ValueSet
+    /// draws on, and says so with `x-unknown-system`. The code was not
+    /// checked, so slice matching must read that as unknown.
+    #[tokio::test]
+    async fn a_code_in_a_system_the_server_lacks_is_unknown() {
+        let (_server, provider) = provider_answering(
+            200,
+            json!({ "resourceType": "Parameters", "parameter": [
+                { "name": "result", "valueBoolean": false },
+                { "name": "message", "valueString": "A definition for CodeSystem 'http://loinc.org' could not be found, so the code cannot be validated" },
+                { "name": "x-caused-by-unknown-system", "valueCanonical": "http://loinc.org" }
+            ] }),
+        )
+        .await;
+        assert!(matches!(
+            provider.membership(EDD, &lab_code()).await,
+            Membership::Unknown(_)
+        ));
+        // Bindings treat an unchecked system as "not disproved", matching
+        // the embedded core pack, rather than as a failed membership.
+        assert!(provider.validate_code(EDD, &lab_code()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_value_set_the_server_does_not_hold_is_unknown() {
+        let (_server, provider) = provider_answering(
+            404,
+            json!({ "resourceType": "OperationOutcome", "issue": [
+                { "severity": "error", "code": "not-found", "diagnostics": "not found" }
+            ] }),
+        )
+        .await;
+        assert!(matches!(
+            provider.membership(EDD, &lab_code()).await,
+            Membership::Unknown(_)
+        ));
+        // Bindings still see an HTTP error, so fail-closed can report it.
+        assert!(provider.validate_code(EDD, &lab_code()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_checked_code_is_in_or_out_of_the_set() {
+        let (_server, out) = provider_answering(
+            200,
+            json!({ "resourceType": "Parameters", "parameter": [
+                { "name": "result", "valueBoolean": false },
+                { "name": "message", "valueString": "The provided code 'http://loinc.org#882-1' was not found in the value set" }
+            ] }),
+        )
+        .await;
+        assert_eq!(out.membership(EDD, &lab_code()).await, Membership::NotInSet);
+        assert!(!out.validate_code(EDD, &lab_code()).await.unwrap());
+
+        let (_server, inside) = provider_answering(
+            200,
+            json!({ "resourceType": "Parameters", "parameter": [
+                { "name": "result", "valueBoolean": true }
+            ] }),
+        )
+        .await;
+        assert_eq!(inside.membership(EDD, &lab_code()).await, Membership::InSet);
+    }
+
+    #[tokio::test]
+    async fn a_server_failure_is_unknown_to_slice_matching_and_an_error_to_bindings() {
+        let (_server, provider) =
+            provider_answering(503, json!({ "resourceType": "OperationOutcome" })).await;
+        assert!(matches!(
+            provider.membership(EDD, &lab_code()).await,
+            Membership::Unknown(_)
+        ));
+        assert!(provider.validate_code(EDD, &lab_code()).await.is_err());
+    }
+
+    /// Optional local check against a running terminology server. CI does
+    /// not set `HFS_SLICE_TEST_TERMINOLOGY`; a developer who has HTS (or
+    /// another `$validate-code` endpoint) locally sets that to the base URL.
+    ///
+    /// `male` in `administrative-gender` must not come back as not-in-set:
+    /// a seed HTS that holds the core ValueSet answers in-set, and one that
+    /// cannot judge it answers unknown. The IPS EDD ValueSet need not be
+    /// stored. A 404 or unknown-system answer is unknown to slice matching,
+    /// never not-in-set; bindings then see either an HTTP error (fail-closed)
+    /// or "not disproved", matching the mock cases above.
+    #[tokio::test]
+    async fn local_terminology_server_when_configured() {
+        let Ok(base) = std::env::var("HFS_SLICE_TEST_TERMINOLOGY") else {
+            return;
+        };
+        let provider = RemoteTerminologyProvider::new(base, Duration::from_secs(5));
+        let gender = CodedValue::Coding(json!({
+            "system": "http://hl7.org/fhir/administrative-gender",
+            "code": "male"
+        }));
+        assert_ne!(
+            provider
+                .membership(
+                    "http://hl7.org/fhir/ValueSet/administrative-gender",
+                    &gender
+                )
+                .await,
+            Membership::NotInSet,
+            "administrative-gender must be in-set or unknown, not a false exclusion"
+        );
+        match provider.membership(EDD, &lab_code()).await {
+            Membership::Unknown(_) => match provider.validate_code(EDD, &lab_code()).await {
+                Ok(true) => {}
+                Err(_) => {}
+                Ok(false) => panic!(
+                    "a ValueSet the server could not judge must not fail a binding as not-in-set"
+                ),
+            },
+            Membership::InSet | Membership::NotInSet => {}
+        }
     }
 }

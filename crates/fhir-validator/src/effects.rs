@@ -94,6 +94,31 @@ pub trait TerminologyProvider: Send + Sync {
         value_set: &str,
         coded: &CodedValue,
     ) -> Result<bool, TerminologyError>;
+
+    /// The same check, keeping "cannot tell" apart from "not in the set".
+    /// Slice matching needs the difference: a code it cannot place is not
+    /// known to be outside the slice. The default reads a failure as
+    /// unknown and trusts `result`.
+    async fn membership(&self, value_set: &str, coded: &CodedValue) -> Membership {
+        match self.validate_code(value_set, coded).await {
+            Ok(true) => Membership::InSet,
+            Ok(false) => Membership::NotInSet,
+            Err(e) => Membership::Unknown(e.0),
+        }
+    }
+}
+
+/// A terminology answer about one coded value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Membership {
+    /// The coded value is in the ValueSet.
+    InSet,
+    /// The coded value is not in the ValueSet.
+    NotInSet,
+    /// The source cannot tell: it does not hold the ValueSet or a
+    /// CodeSystem the ValueSet draws on, or it could not be reached. The
+    /// reason is fit to show.
+    Unknown(String),
 }
 
 /// A terminology-service failure (network, unknown ValueSet, ...).

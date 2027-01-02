@@ -34,9 +34,10 @@ pub(crate) mod messages {
     };
 }
 
-use crate::effects::{Deferred, EffectHandlers};
+use crate::effects::{Deferred, EffectHandlers, TerminologyProvider};
 use crate::resolver::SchemaResolver;
 use crate::terminology::SliceTerminologySource;
+use crate::terminology::{AnsweredTerminology, TerminologyQuestions};
 use helios_fhir::FhirVersion;
 use serde_json::Value;
 use std::sync::Arc;
@@ -59,7 +60,10 @@ pub enum UnknownProfilePolicy {
 }
 
 /// Options for one validation run.
-#[derive(Debug, Clone)]
+///
+/// `slice_terminology_provider` and `slice_constraints` are trait objects
+/// without `Debug`, so the manual impl names only whether each is set.
+#[derive(Clone)]
 pub struct ValidationOptions {
     /// Extra profile canonicals/names to layer on, in addition to the root
     /// schema and (optionally) `meta.profile`.
@@ -90,6 +94,40 @@ pub struct ValidationOptions {
     /// storage; a caller that has a store prefetches relative `Type/id`
     /// targets here.
     pub resolution_resources: Vec<Value>,
+    /// Terminology that slice matching asks about coded values, beyond the
+    /// offline sources above: typically the terminology server. Read by
+    /// [`Validator::validate`], which asks it before the walk it reports;
+    /// [`Validator::validate_sync`] cannot wait on it and leaves those
+    /// questions unknown.
+    pub slice_terminology_provider: Option<Arc<dyn TerminologyProvider>>,
+    /// Evaluates the invariants of a profile while slice matching checks
+    /// whether an item conforms to it, as the terminology above checks its
+    /// required bindings. Without it, invariants are not checked during
+    /// slice matching, and an item that fits a profile with invariants
+    /// structurally is not known to conform to it.
+    pub slice_constraints: Option<Arc<dyn crate::effects::ConstraintEvaluator>>,
+    /// The FHIR version `slice_constraints` evaluates against.
+    pub fhir_version: FhirVersion,
+}
+
+impl std::fmt::Debug for ValidationOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidationOptions")
+            .field("profiles", &self.profiles)
+            .field("use_meta_profiles", &self.use_meta_profiles)
+            .field("unknown_profile", &self.unknown_profile)
+            .field("check_extension_context", &self.check_extension_context)
+            .field("slice_terminology", &self.slice_terminology)
+            .field("slice_binding_version", &self.slice_binding_version)
+            .field("resolution_resources", &self.resolution_resources.len())
+            .field(
+                "slice_terminology_provider",
+                &self.slice_terminology_provider.is_some(),
+            )
+            .field("slice_constraints", &self.slice_constraints.is_some())
+            .field("fhir_version", &self.fhir_version)
+            .finish()
+    }
 }
 
 impl Default for ValidationOptions {
@@ -102,6 +140,9 @@ impl Default for ValidationOptions {
             slice_terminology: None,
             slice_binding_version: None,
             resolution_resources: Vec::new(),
+            slice_terminology_provider: None,
+            slice_constraints: None,
+            fhir_version: FhirVersion::default_enabled(),
         }
     }
 }
@@ -114,6 +155,10 @@ pub struct SyncOutcome {
     /// Constraint/binding obligations for the async effects pass (Phase 4).
     pub deferred: Vec<Deferred>,
 }
+
+/// Rounds of terminology questions one validation asks at most. Each round
+/// places items one slicing level deeper, and real profiles nest a handful.
+const MAX_TERMINOLOGY_ROUNDS: usize = 8;
 
 /// The validator: a resolver plus the walk.
 pub struct Validator {
@@ -143,10 +188,55 @@ impl Validator {
         opts: &ValidationOptions,
         effects: &EffectHandlers<'_>,
     ) -> Vec<ValidationError> {
+        // Slice matching asks terminology questions the synchronous walk
+        // cannot answer itself. Walk to collect them, ask, and walk again
+        // only while answers are new; an answer can place an item in a
+        // slice whose own profile raises further questions.
+        let mut owned;
+        let opts = if opts.fhir_version == version {
+            opts
+        } else {
+            owned = opts.clone();
+            owned.fhir_version = version;
+            &owned
+        };
+        let answered = opts
+            .slice_terminology_provider
+            .clone()
+            .map(AnsweredTerminology::new);
+        let questions = TerminologyQuestions::default();
         let SyncOutcome {
             mut errors,
             deferred,
-        } = self.validate_sync(resource, opts);
+        } = match &answered {
+            Some(answered) => {
+                // Keep the walk that had nothing new to ask: a second walk
+                // after `answer` returns 0 would repeat it. Resources with
+                // no slice-terminology questions (the usual $validate) walk
+                // once, as they did before a provider was wired.
+                let mut outcome = walk::validate_asking(
+                    self.resolver.as_ref(),
+                    resource,
+                    opts,
+                    answered,
+                    &questions,
+                );
+                for _ in 0..MAX_TERMINOLOGY_ROUNDS {
+                    if answered.answer(&questions).await == 0 {
+                        break;
+                    }
+                    outcome = walk::validate_asking(
+                        self.resolver.as_ref(),
+                        resource,
+                        opts,
+                        answered,
+                        &questions,
+                    );
+                }
+                outcome
+            }
+            None => self.validate_sync(resource, opts),
+        };
         crate::effects::execute(resource, version, &deferred, effects, &mut errors).await;
         errors
     }

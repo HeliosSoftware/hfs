@@ -60,6 +60,9 @@ pub enum ErrorKind {
     SliceUnmatched,
     /// Matched items violate the declared slice order (`ordered: true`).
     SliceOrder,
+    /// An array item matched more than one slice of one slicing. A reslice
+    /// and its parent count as one match (#3404).
+    SliceAmbiguous,
     /// A referenced schema (root, `base`, or complex `type`) could not be
     /// resolved. The reference validator throws here; we report and continue.
     UnknownSchema,
@@ -278,6 +281,17 @@ pub(crate) fn msg_slice_unmatched_unjudged(rule: &str, matchless: &[&str]) -> St
 /// [helios] `ordered: true` violation, at the out-of-order item's path.
 pub(crate) fn msg_slice_order(slice: &str) -> String {
     format!("slice '{slice}' is out of order (ordered slicing)")
+}
+
+/// [helios] an item matched more than one independent slice, at the item's
+/// path. `slices` are the slice names, in declaration order.
+pub(crate) fn msg_slice_ambiguous(slices: &[&str]) -> String {
+    let names = slices
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("item matches more than one slice: {names}")
 }
 
 /// [helios] a primitive value has the wrong JSON type class.
@@ -532,12 +546,24 @@ mod tests {
             "slice 'home' is out of order (ordered slicing)"
         );
         assert_eq!(
+            msg_slice_ambiguous(&["A", "B"]),
+            "item matches more than one slice: 'A', 'B'"
+        );
+        assert_eq!(
+            msg_slice_ambiguous(&["A", "B", "C"]),
+            "item matches more than one slice: 'A', 'B', 'C'"
+        );
+        assert_eq!(
             serde_json::to_value(ErrorKind::SliceUnmatched).unwrap(),
             json!("slice-unmatched")
         );
         assert_eq!(
             serde_json::to_value(ErrorKind::SliceOrder).unwrap(),
             json!("slice-order")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorKind::SliceAmbiguous).unwrap(),
+            json!("slice-ambiguous")
         );
     }
 

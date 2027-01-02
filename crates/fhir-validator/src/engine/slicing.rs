@@ -10,6 +10,16 @@
 //!   item in the plain pass — duplicating base-set errors; we consume
 //!   matched items instead, which is indistinguishable on the conformance
 //!   suite and saner on real resources);
+//! - an item that matches more than one independent slice of one slicing is
+//!   reported at the item's path. A reslice and its parent are one match.
+//!   That slicing's schemas are not applied to the item, so it is not judged
+//!   against both slices' `fixed` values. A `profile` match counts toward
+//!   that report only when conformance is shown: structure, required
+//!   bindings the terminology can judge, and invariants when an evaluator
+//!   is set. A fit the terminology or the invariants cannot judge is
+//!   counted in the slice, so `max` still applies, and is not evidence of
+//!   ambiguity. A slice whose membership stayed unknown is not held to its
+//!   `min` (#3404);
 //! - **sweep**: `rules: closed` (with `@default` absorption) and
 //!   `rules: openAtEnd` violations, `ordered` violations, then per-slice
 //!   `min`/`max` cardinality in slice declaration order.
@@ -22,13 +32,16 @@
 //! Match types: `pattern` (partial deep equality), `type` (the type a choice
 //! key names, `valueQuantity`, else a type inferred from the JSON shape),
 //! `profile` (meta.profile claim, compared without `|version`, or a value of
-//! the profile's type that validates against the profile with no error; a
-//! profile the resolver does not know leaves the slice undecided, as below;
-//! one it resolves at another version is applied and reported once per
-//! walk), `binding` (coded value
+//! the profile's type that conforms to the profile: structure, required
+//! bindings, and invariants. A binding or invariant that cannot be judged
+//! leaves the match inferred and the slice undecided. A profile the
+//! resolver does not know leaves the slice undecided, as below; one it
+//! resolves at another version is applied and reported once per walk),
+//! `binding` (coded value
 //! equals the match payload when it is an inline code; a ValueSet canonical
-//! is expanded against `slice_terminology`, or the embedded core pack when
-//! only `slice_binding_version` is set; a value set that source cannot
+//! is expanded against `slice_terminology`, the embedded core pack when
+//! `slice_binding_version` is set, or answers gathered from
+//! `slice_terminology_provider`; a value set that source cannot
 //! judge leaves the slice undecided: its `min` and the `closed` /
 //! `openAtEnd` rules are not enforced for the items concerned),
 //! `exists` (presence/absence of each `{path, exists}` entry, with
@@ -45,7 +58,7 @@
 
 use super::errors::{self, ErrorKind, Severity};
 use super::walk::{
-    SchemaSet, WalkCtx, add_schemas_to_set, conforms_to, is_slice_match, validate_node,
+    Conformance, SchemaSet, WalkCtx, add_schemas_to_set, conforms_to, is_slice_match, validate_node,
 };
 use crate::resolver::strip_canonical_version;
 use crate::schema::{FhirSchema, Match, Slice, Slicing, kind};
@@ -63,9 +76,16 @@ struct LayerMark {
     counters: IndexMap<String, u64>,
     /// For each array item, the slice names it matched (declaration order).
     item_matches: Vec<Vec<String>>,
+    /// The subset of `item_matches` the matcher decided. Left out are the
+    /// `profile` matches whose conformance could not be judged and, when the
+    /// item matched several slices, those on a claim the item does not live
+    /// up to. Such an item is not known to belong to the slice, so the match
+    /// is no evidence that the item is in two slices (#3404).
+    decided_matches: Vec<Vec<String>>,
     /// Slices some item could be neither put in nor kept out of: a `binding`
-    /// matcher whose value set the terminology source cannot judge. Their
-    /// `min` is not enforced.
+    /// matcher whose value set the terminology source cannot judge, or a
+    /// `profile` match whose bindings or invariants could not be judged.
+    /// Their `min` is not enforced.
     undecided_slices: HashSet<String>,
     /// Items left out of a slice only because it was undecided. The
     /// `closed` and `openAtEnd` rules do not report them.
@@ -134,6 +154,7 @@ pub(super) fn validate_slices(
         let mut counters: IndexMap<String, u64> =
             slicing.slices.keys().map(|k| (k.clone(), 0)).collect();
         let mut item_matches: Vec<Vec<String>> = vec![Vec::new(); items.len()];
+        let mut decided_matches: Vec<Vec<String>> = vec![Vec::new(); items.len()];
         let mut undecided_slices: HashSet<String> = HashSet::new();
         let mut undecided_items: Vec<bool> = vec![false; items.len()];
         for (index, item) in items.iter().enumerate() {
@@ -146,13 +167,35 @@ pub(super) fn validate_slices(
                     continue;
                 }
                 ctx.slice_undecided.set(false);
+                ctx.slice_inferred.set(false);
                 if slice_matches_with_reslice(ctx, &slicing, slice, item) {
                     *counters.get_mut(name).expect("counter exists") += 1;
                     item_matches[index].push(name.clone());
+                    if !ctx.slice_inferred.get() {
+                        decided_matches[index].push(name.clone());
+                    }
+                    if ctx.slice_undecided.get() {
+                        // Counted, since nothing rules it out, but its
+                        // slice's `min` cannot be held against the item.
+                        undecided_slices.insert(name.clone());
+                    }
                 } else if ctx.slice_undecided.get() {
                     undecided_slices.insert(name.clone());
                     undecided_items[index] = true;
                 }
+            }
+            // Before two matches are called ambiguous, check the claims
+            // behind them: a false or unconfirmed claim is not evidence
+            // the item is in two slices.
+            let decided = &mut decided_matches[index];
+            if decided.len() > 1 {
+                ctx.verify_claims.set(true);
+                decided.retain(|name| {
+                    ctx.slice_inferred.set(false);
+                    slice_matches_with_reslice(ctx, &slicing, &slicing.slices[name], item)
+                        && !ctx.slice_inferred.get()
+                });
+                ctx.verify_claims.set(false);
             }
         }
         let matchless: Vec<String> = slicing
@@ -182,6 +225,7 @@ pub(super) fn validate_slices(
             slicing,
             counters,
             item_matches,
+            decided_matches,
             undecided_slices,
             undecided_items,
             matchless,
@@ -192,12 +236,31 @@ pub(super) fn validate_slices(
     let mut consumed: HashSet<usize> = HashSet::new();
     for (index, item) in items.iter().enumerate() {
         let mut slice_schemas: Vec<(String, Arc<crate::schema::FhirSchema>)> = Vec::new();
+        let mut reported = false;
         for mark in &marks {
+            let independent = independent_matches(&mark.slicing, &mark.decided_matches[index]);
+            if independent.len() > 1 {
+                if !reported {
+                    ctx.path.push_index(index);
+                    reported = true;
+                }
+                ctx.error(
+                    ErrorKind::SliceAmbiguous,
+                    errors::msg_slice_ambiguous(&independent),
+                );
+                // Do not apply this slicing's schemas: the item cannot
+                // belong to both, and applying both reports each slice's
+                // fixed values against the other.
+                continue;
+            }
             for name in &mark.item_matches[index] {
                 if let Some(schema) = &mark.slicing.slices[name].schema {
                     slice_schemas.push((name.clone(), Arc::clone(schema)));
                 }
             }
+        }
+        if reported {
+            ctx.path.pop();
         }
         if slice_schemas.is_empty() {
             continue;
@@ -301,6 +364,45 @@ pub(super) fn validate_slices(
     }
 
     consumed
+}
+
+/// Matched slices that are not merely the parent of another match.
+///
+/// A reslice also matches its parent, so `mrn` and `mrn/primary` are one
+/// membership. Two siblings, or two children of one parent, are not.
+fn independent_matches<'a>(slicing: &Slicing, matched: &'a [String]) -> Vec<&'a str> {
+    matched
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            !matched
+                .iter()
+                .any(|other| is_reslice_of(slicing, other, name))
+        })
+        .collect()
+}
+
+/// Is `descendant` a reslice of `ancestor`, directly or through further
+/// reslices?
+fn is_reslice_of(slicing: &Slicing, descendant: &str, ancestor: &str) -> bool {
+    let mut current = descendant;
+    for _ in 0..slicing.slices.len() {
+        let Some(parent) = slicing
+            .slices
+            .get(current)
+            .and_then(|slice| slice.reslice.as_deref())
+        else {
+            return false;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        if parent == current {
+            return false;
+        }
+        current = parent;
+    }
+    false
 }
 
 /// Reslice-aware match: a child slice `parent/child` only matches when the
@@ -918,6 +1020,16 @@ fn profile_matches(
             .filter_map(Value::as_str)
             .any(|p| strip_canonical_version(p) == bare)
     {
+        if let Some(ctx) = ctx
+            && ctx.verify_claims.get()
+            && !ctx.resolver.resolve(profile).is_some_and(|schema| {
+                conforms_to(ctx, schema, profile, item) == Conformance::Conforms
+            })
+        {
+            // The claim is false or cannot be confirmed, or its profile is
+            // not loaded to tell.
+            ctx.slice_inferred.set(true);
+        }
         return true;
     }
     // Extension slices: match by url when the profile canonical is the
@@ -947,7 +1059,19 @@ fn profile_matches(
     if schema.derivation.as_deref() != Some("constraint") {
         return true;
     }
-    conforms_to(ctx, schema, profile, item)
+    match conforms_to(ctx, schema, profile, item) {
+        Conformance::Conforms => true,
+        Conformance::DoesNot => false,
+        Conformance::Unknown => {
+            // Nothing checked rules the profile out, but its bindings or
+            // invariants were not judged, and those can be all that tells
+            // two profiles of one type apart. The item is not ruled out of
+            // the slice, and not known to be in it either.
+            ctx.slice_undecided.set(true);
+            ctx.slice_inferred.set(true);
+            true
+        }
+    }
 }
 
 /// Is `item` of the type the profile `schema` constrains?
@@ -993,11 +1117,11 @@ fn binding_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, needle: &str) -> boo
         // neither in the slice nor known to be outside it.
         let mut unjudged = false;
         if let Some(ctx) = ctx
-            && let Some(tx) = ctx.terminology.as_deref()
+            && ctx.has_terminology()
             && let Some(coded) = crate::effects::coded_value(item, None)
             && carries_a_code(&coded)
         {
-            match tx.member(needle, &coded) {
+            match ctx.member(needle, &coded) {
                 Some(true) => return true,
                 Some(false) => {}
                 None => unjudged = true,
@@ -1039,7 +1163,7 @@ fn binding_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, needle: &str) -> boo
 
 /// Does the coded value name a code at all? One that does not (a
 /// CodeableConcept with only `text`) is in no value set, whichever it is.
-fn carries_a_code(coded: &crate::effects::CodedValue) -> bool {
+pub(super) fn carries_a_code(coded: &crate::effects::CodedValue) -> bool {
     use crate::effects::CodedValue;
     let has_code = |coding: &Value| coding.get("code").and_then(Value::as_str).is_some();
     match coded {
